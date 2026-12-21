@@ -1173,7 +1173,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         if self.lyrics_path:
             base = Path(self.lyrics_path)
             pref_dir = _ws.load_app_settings().get("default_lyrics_dir")
-            save_parent = Path(pref_dir) if pref_dir else base.parent
+            save_parent = Path(pref_dir) if pref_dir and Path(pref_dir).is_dir() else base.parent
             default_name = save_parent / (base.stem + " - 逐字轴.lrc")
         else:
             save_parent = _ws.default_save_dir("lyrics", self.ctx) if self.ctx else ROOT
@@ -2027,8 +2027,8 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
 
     def _on_seek(self, _sec: float) -> None:
         if self._play_timer.isActive():
-            self._resume_after_scrub = self.sw_continuous.isChecked()
             self.stop_play()
+            self._resume_after_scrub = self.sw_continuous.isChecked()
 
     def _on_seek_finished(self, sec: float) -> None:
         if self._resume_after_scrub:
@@ -2199,6 +2199,10 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             self.ribbon.playhead_sec = self._player.current_time()
             self.ribbon.ensure_playhead_visible(self.ribbon.playhead_sec)
             self.stop_play()
+            if (self._play_mode == "continuous" and self._player.duration_sec > 0
+                    and self.ribbon.playhead_sec >= self._player.duration_sec):
+                self.ribbon.update()
+                return
             self._start_playback_for_current_mode()
 
     def _idle_play_label(self) -> str:
@@ -2231,7 +2235,9 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         return None
 
     def _start_playback_for_current_mode(self, *, from_line_start: bool = False) -> None:
+        self._resume_after_scrub = False
         if not self.audio_path:
+            self.stop_play()
             self._toast("请先选择音频", "支持播放人声或原唱试听本句。", tone="warn")
             return
         ln = self._active_line()
@@ -2244,13 +2250,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             else:
                 s = self.ribbon.playhead_sec if self.ribbon.view_start <= self.ribbon.playhead_sec <= self.ribbon.view_end else self.ribbon.view_start
             self._play_stop_sec = None
-            if self._player.play_window(self.audio_path, s, None, speed=speed):
-                self.ribbon.playhead_sec = s
-                self._play_timer.start()
-                self._update_play_btn_label()
-            return
-
-        if self.sw_auto_next.isChecked():
+        elif self.sw_auto_next.isChecked():
             self._play_mode = "auto_next"
             ls, le = self._line_play_bounds(ln)
             if not from_line_start and ls <= self.ribbon.playhead_sec < le - 0.12:
@@ -2258,18 +2258,18 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             else:
                 s = ls
             self._play_stop_sec = le
-            if self._player.play_window(self.audio_path, s, le, speed=speed):
-                self.ribbon.playhead_sec = s
-                self._play_timer.start()
-                self._update_play_btn_label()
-            return
+        else:
+            self._play_mode = "single"
+            s = self.ribbon.playhead_sec if self.ribbon.view_start <= self.ribbon.playhead_sec < self.ribbon.view_end - 0.1 else self.ribbon.view_start
+            self._play_stop_sec = self.ribbon.view_end
 
-        self._play_mode = "single"
-        s = self.ribbon.playhead_sec if self.ribbon.view_start <= self.ribbon.playhead_sec < self.ribbon.view_end - 0.1 else self.ribbon.view_start
-        self._play_stop_sec = self.ribbon.view_end
-        if self._player.play_window(self.audio_path, s, self.ribbon.view_end, speed=speed):
-            self._play_timer.start()
-            self._update_play_btn_label()
+        if not self._player.play_window(self.audio_path, s, self._play_stop_sec, speed=speed):
+            # An auto-next failure must not keep the previous line's timer alive.
+            self.stop_play()
+            return
+        self.ribbon.playhead_sec = s
+        self._play_timer.start()
+        self._update_play_btn_label()
 
     def toggle_play_line(self) -> None:
         if self._play_timer.isActive():
@@ -2287,6 +2287,8 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         return None
 
     def _on_play_tick(self) -> None:
+        if not self._play_timer.isActive():
+            return
         if not self._player.is_playing:
             if self._play_mode == "auto_next" and self.sw_auto_next.isChecked():
                 nxt = self._next_playable_line_index(self.current_line_idx)
@@ -2319,6 +2321,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
 
     def stop_play(self) -> None:
         self._play_timer.stop()
+        self._resume_after_scrub = False
         self._player.stop()
         self._play_stop_sec = None
         self._update_play_btn_label()

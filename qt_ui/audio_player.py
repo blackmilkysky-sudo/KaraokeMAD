@@ -424,6 +424,8 @@ class SliceAuditionPlayer:
         cur = self._start_sec + (time.perf_counter() - self._wall_t0) * self._speed
         if cur >= self._end_sec:
             self._playing = False
+            # A second position query before the UI's next tick must stay at EOF.
+            self._start_sec = self._end_sec
             return self._end_sec
         return cur
 

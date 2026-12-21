@@ -314,8 +314,15 @@ class SettingsDialog(QtWidgets.QDialog):
             info = detected_tools.get(spec.key) or {}
             found_path = str(info.get("path") or "")
             pf.set_path(ov or found_path, emit=False)
+            badge.setToolTip("")
             if ov and Path(ov).is_file():
                 badge.set_tone("ok", "手动指定")
+            elif ov:
+                badge.set_tone("warn", "路径失效")
+                if found_path and Path(found_path).is_file():
+                    badge.setToolTip(f"当前使用自动探测到的程序：{found_path}")
+                else:
+                    badge.setToolTip("未找到可用程序，请重新选择路径。")
             elif found_path and Path(found_path).is_file():
                 badge.set_tone("info", "已探测")
             else:

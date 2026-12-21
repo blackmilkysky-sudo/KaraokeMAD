@@ -173,14 +173,14 @@ def default_save_dir(
     """Resolve the default directory for save/open dialogs based on Settings and active project."""
     cfg = load_app_settings()
     if kind == "project":
-        if cfg["default_project_root"]:
+        if cfg["default_project_root"] and Path(cfg["default_project_root"]).is_dir():
             return Path(cfg["default_project_root"])
         if ctx is not None and ctx.project_dir and ctx.project_dir.parent.is_dir():
             return ctx.project_dir.parent
         return Path.home()
 
     if kind == "audio":
-        if cfg["default_audio_output_dir"]:
+        if cfg["default_audio_output_dir"] and Path(cfg["default_audio_output_dir"]).is_dir():
             return Path(cfg["default_audio_output_dir"])
         if source_path:
             sp = Path(source_path)
@@ -189,7 +189,7 @@ def default_save_dir(
         return ctx.working_dir() if ctx is not None else Path(__file__).resolve().parent
 
     if kind in ("lyrics", "timing"):
-        if cfg["default_lyrics_dir"]:
+        if cfg["default_lyrics_dir"] and Path(cfg["default_lyrics_dir"]).is_dir():
             return Path(cfg["default_lyrics_dir"])
         if ctx is not None:
             return ctx.working_dir()
@@ -201,7 +201,7 @@ def default_save_dir(
     if kind == "export":
         if ctx is not None and ctx.export_dir:
             return Path(ctx.export_dir)
-        if cfg["default_export_dir"]:
+        if cfg["default_export_dir"] and Path(cfg["default_export_dir"]).is_dir():
             return Path(cfg["default_export_dir"])
         base = ctx.working_dir() if ctx is not None else Path(__file__).resolve().parent
         return base / "exports"
@@ -390,6 +390,11 @@ def resolve_ffmpeg(*, required: bool = False) -> str:
         from imageio_ffmpeg import get_ffmpeg_exe
 
         path = get_ffmpeg_exe()
+        if os.environ.get("IMAGEIO_FFMPEG_EXE") and not (path and Path(path).is_file()):
+            # The bundled package trusts the override without checking it.
+            # Retry its automatic search without changing the process environment.
+            from imageio_ffmpeg._utils import _get_ffmpeg_exe
+            path = _get_ffmpeg_exe()
         if path and Path(path).is_file():
             return str(Path(path).resolve())
     except Exception:
@@ -539,7 +544,7 @@ def _uses_portable_python(executable: str) -> bool:
 def detect_environment(saved_overrides: dict[str, str] | None = None) -> dict[str, Any]:
     """Inspect bundled Python, FFmpeg, ONNX runtime providers, AI models, and external NLE tools."""
     overrides = dict(saved_overrides or {})
-    if not overrides:
+    if saved_overrides is None:
         prefs = lyric_files.load_preferences()
         if isinstance(prefs.get("tool_paths"), dict):
             overrides = dict(prefs["tool_paths"])
@@ -556,7 +561,7 @@ def detect_environment(saved_overrides: dict[str, str] | None = None) -> dict[st
             "stage": spec.stage,
             "path": detected,
             "found": bool(detected and Path(detected).is_file()),
-            "overridden": bool(overrides.get(spec.key)),
+            "overridden": bool(overrides.get(spec.key) and Path(overrides[spec.key]).is_file()),
             "download_url": spec.download_url,
         }
 
@@ -868,7 +873,7 @@ class ProjectContext:
         self._apply_dict({"song_title": song_title.strip() or directory.name})
         self.mad_work_dir = str((directory / "mad").resolve())
         default_exp = load_app_settings().get("default_export_dir") or ""
-        if default_exp:
+        if default_exp and Path(default_exp).is_dir():
             self.export_dir = str((Path(default_exp) / directory.name).resolve())
         else:
             self.export_dir = str((directory / "exports").resolve())
@@ -948,6 +953,15 @@ class ProjectContext:
         return self.project_file
 
     def update(self, save_disk: bool = True, *, require_save: bool = False, **changes: Any) -> None:
+        # In shortcut mode the same context is reused across songs. Keep
+        # explicit replacements supplied by the caller, not the last song's outputs.
+        if (not self.project_file and self.source_audio and "source_audio" in changes
+                and changes["source_audio"] != self.source_audio):
+            if "extras" not in changes and "delivery_dir" in self.extras:
+                changes["extras"] = {k: v for k, v in self.extras.items() if k != "delivery_dir"}
+            if "exports" not in changes:
+                changes["exports"] = {k: v for k, v in self.exports.items()
+                                      if k not in {"karaoke_on", "karaoke_off", "karaoke_chorus"}}
         previous = {k: getattr(self, k) for k in changes} if require_save else {}
         changed: dict[str, Any] = {}
         for key, value in changes.items():

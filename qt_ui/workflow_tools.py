@@ -22,6 +22,8 @@ def describe(r):
             detail = f'最大偏差 {delay} ms' if delay is not None else '暂无可靠音频偏差'
             rows.append(f"{v['label']} · {labels[v['status']]} · {video.get('decoded_frames', '—')} 帧"
                         f" · {video.get('fps', '—')} fps · {detail}\n{v['output_path']}")
+            if v.get('master_path'):
+                rows[-1] += f"\n母带 {v['master_path']}"
         rows.extend(item['message'] for item in r['findings'])
         return rows
     if r.get('schema') == 'utatsumugi.batch_run_result.v1':

@@ -1749,9 +1749,10 @@ class Delivery(GlassCard):
         self.message.setWordWrap(True)
         self.message.setProperty('role', 'muted')
         self.body.addWidget(self.message)
-        self.progress.connect(self.message.setText)
+        self.progress.connect(self._show_delivery_progress)
         self.done.connect(self.finish)
         self.inputs = None
+        self._active_delivery = None
         self.running = False
         self._probe_hw_encoders_async()
         self.refresh()
@@ -1809,7 +1810,7 @@ class Delivery(GlassCard):
         self._update_status_summary()
 
     def _update_status_summary(self) -> None:
-        if self.running:
+        if self.running and self._active_delivery == self._song_identity():
             return
         eng = self.sub_engine.currentData()
         if eng == 'nico':
@@ -1910,8 +1911,11 @@ class Delivery(GlassCard):
         self._update_status_summary()
 
     def _version_summary(self, *_):
-        names = [f'{delivery.VERSIONS[k]}（{Path(self.inputs[k]).name}）'
-                 for k, b in self.switches.items() if b.isChecked() and (self.inputs or {}).get(k)]
+        selected = {k: Path(self.inputs[k]) for k, b in self.switches.items()
+                    if b.isChecked() and (self.inputs or {}).get(k)}
+        basenames = [p.name.casefold() for p in selected.values()]
+        names = [f'{delivery.VERSIONS[k]}（{p if basenames.count(p.name.casefold()) > 1 else p.name}）'
+                 for k, p in selected.items()]
         self.version_summary.setText(
             ('本次交付 ' + '、'.join(names) if names else '尚未选择交付音轨')
             + '\n目标目录 ' + (self.folder.path() or '未选择') + '。第六步 MAD 仅作底片。')
@@ -1923,8 +1927,9 @@ class Delivery(GlassCard):
         valid = (
             self.mode.currentIndex() == 1
             and bool(sync.get('target_path'))
-            and sync.get('ref_path') == self.ctx.source_audio
-            and sync['target_path'] in selected
+            and bool(sync.get('ref_path') and self.ctx.source_audio)
+            and Path(sync['ref_path']).resolve() == Path(self.ctx.source_audio).resolve()
+            and Path(sync['target_path']).resolve() in {Path(p).resolve() for p in selected if p}
         )
         self.sync.setEnabled(valid)
         if not valid:
@@ -1934,6 +1939,23 @@ class Delivery(GlassCard):
             if valid
             else '选择 MP4，并在第 2 步用原唱作参考分析当前目标轨道'
         )
+
+    def _song_identity(self):
+        ctx = self.ctx
+        return (ctx.project_file, ctx.source_audio, ctx.instrumental_audio, ctx.chorus_audio)
+
+    def _show_delivery_progress(self, message):
+        if self.running and self._active_delivery == self._song_identity():
+            self.message.setText(message)
+
+    def _check_delivery_inputs(self):
+        if self.running:
+            return False
+        if self._displayed_song != self._song_identity():
+            self.refresh()
+            self.shell.toast('音轨已变更', '请核对当前歌曲、交付版本和目录后重试。', tone='warn')
+            return False
+        return True
 
     def refresh(self):
         ctx = self.ctx
@@ -1976,6 +1998,7 @@ class Delivery(GlassCard):
                     with QtCore.QSignalBlocker(self.video_encoder):
                         self.video_encoder.setCurrentIndex(enc_idx)
 
+        self._displayed_song = self._song_identity()
         inputs = dict(on=ctx.source_audio, off=ctx.instrumental_audio, chorus=ctx.chorus_audio)
         for k, b in self.switches.items():
             ok = Path(inputs[k]).is_file()
@@ -1988,6 +2011,8 @@ class Delivery(GlassCard):
         self._update_status_summary()
 
     def audit_versions(self):
+        if not self._check_delivery_inputs():
+            return
         from qt_ui.workflow_tools import Report
         from delivery_audit import inspect_versions
         tracks = {k: self.inputs[k] for k, b in self.switches.items() if b.isChecked()}
@@ -2002,6 +2027,9 @@ class Delivery(GlassCard):
         Report(self, '核对已交付版本', inspect, cancel=stop).exec()
 
     def start(self):
+        if not self._check_delivery_inputs():
+            return
+        song = self._displayed_song
         tracks = {k: self.inputs[k] for k, b in self.switches.items() if b.isChecked()}
         if not tracks or not self.video.path() or not self.folder.path():
             self.shell.toast('请先选择画面、音轨和目录', tone='warn')
@@ -2090,7 +2118,11 @@ class Delivery(GlassCard):
         fmt = ('mkv', 'mp4')[self.mode.currentIndex()]
         encoder = self.video_encoder.currentData() or 'libx264'
         sync = dict(self.ctx.audio_sync) if self.sync.isChecked() else None
-        self.project = self.ctx.project_file
+        if song != self._song_identity():
+            self.refresh()
+            self.shell.toast('歌曲已变更，请重新确认交付版本', tone='warn')
+            return
+        self._active_delivery = song
         self.expected_files = {'karaoke_' + key for key in tracks}
         self.running = True
         self.cancel.clear()
@@ -2122,10 +2154,14 @@ class Delivery(GlassCard):
         threading.Thread(target=work, daemon=True).start()
 
     def finish(self, files, error):
+        song, self._active_delivery = self._active_delivery, None
         self.running = False
         self.stop.hide()
         self.go.setEnabled(True)
         self.audit.setEnabled(True)
+        if song is not None and song != self._song_identity():
+            self.refresh()
+            return
         if not error and (not files or set(files) != getattr(self, 'expected_files', set(files))
                           or any(not Path(p).is_file() for p in files.values())):
             error = '实际输出与所选版本不符，请检查目标目录。'
@@ -2133,8 +2169,7 @@ class Delivery(GlassCard):
             self.message.setText(error)
             self.shell.toast('交付已停止', error, tone='warn' if self.cancel.is_set() else 'error')
             return
-        if self.ctx.project_file == self.project:
-            self.ctx.update(exports={**self.ctx.exports, **files})
+        self.ctx.update(exports={**self.ctx.exports, **files})
         first_out = next(iter(files.values()))
         self.message.setText('本次已交付 ' + '、'.join(Path(p).name for p in files.values()))
         self.shell.toast(f'已交付 {len(files)} 个版本', str(Path(first_out).parent), tone='ok')

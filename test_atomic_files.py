@@ -2,8 +2,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from atomic_files import publish_new_files, write_json_atomic
 
@@ -64,21 +65,32 @@ class AtomicWriteTests(unittest.TestCase):
 
     def test_windows_busy_then_released(self):
         real_replace = Path.replace
+        actual_locks = []
+
         def retry(pending, target):
             if replace.call_count <= 2:
                 self.assertEqual(target.read_bytes(), b'original')
                 busy = PermissionError()
                 busy.winerror = 32 if replace.call_count == 1 else 5
                 raise busy
-            return real_replace(pending, target)
+            try:
+                return real_replace(pending, target)
+            except PermissionError as exc:
+                # The real file may still be locked after the two simulated failures.
+                self.assertIn(getattr(exc, 'winerror', None), (5, 32, 33))
+                actual_locks.append(exc.winerror)
+                raise
 
         with TemporaryDirectory() as folder:
             dest = Path(folder)/'settings.json'
             dest.write_bytes(b'original')
+            # Observe only the writer's delays and let real Windows locks expire.
             with patch.object(Path, 'replace', autospec=True, side_effect=retry) as replace, \
-                    patch('atomic_files.time.sleep') as wait:
+                    patch('atomic_files.time', wraps=time) as clock:
                 write_json_atomic(dest, {'title':'空'})
-                self.assertEqual(wait.call_count, 2)
+                self.assertEqual(replace.call_count, 3 + len(actual_locks))
+                delays = (.02, .04, .08, .16, .32)[:2 + len(actual_locks)]
+                self.assertEqual(clock.sleep.call_args_list, [call(delay) for delay in delays])
             self.assertEqual(json.loads(dest.read_bytes()), {'title':'空'})
             self.assertEqual(list(dest.parent.iterdir()), [dest])
 
@@ -90,7 +102,7 @@ class AtomicWriteTests(unittest.TestCase):
                 error = PermissionError()
                 error.winerror = code
                 with patch.object(Path, 'replace', side_effect=error) as replace, \
-                        patch('atomic_files.time.sleep'), self.assertRaises(PermissionError):
+                        patch('atomic_files.time'), self.assertRaises(PermissionError):
                     write_json_atomic(dest, {'new':True})
                 self.assertEqual(replace.call_count, expected)
                 self.assertEqual(dest.read_bytes(), b'original')
