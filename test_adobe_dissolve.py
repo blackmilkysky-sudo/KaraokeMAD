@@ -18,6 +18,50 @@ from test_adobe_retime import project
 
 
 class AdobeDissolveTest(unittest.TestCase):
+    def test_pr_solo_preserves_audible_mix_on_both_stereo_ports(self):
+        p = project()
+        tracks = p["tracks"]["audio"]
+        tracks.insert(0, dict(tracks[0], id="A1", path="main.wav"))
+        for solo, mute, expected in (
+            ((), (), (True, True)),
+            ((1,), (), (False, True)),
+            ((0,), (0,), (False, False)),
+            ((0, 1), (1,), (True, False)),
+            ((0, 1), (), (True, True)),
+        ):
+            for i, track in enumerate(tracks):
+                track.update(solo=i in solo, mute=i in mute)
+            with self.subTest(solo=solo, mute=mute), TemporaryDirectory() as tmp:
+                path = interchange.export_fcp7_xml(p, Path(tmp) / "solo.xml")
+                rows = ET.parse(path).findall("./sequence/media/audio/track")
+                self.assertEqual(len(rows), 4)
+                for row, audible in zip(rows, (expected[0],) * 2 + (expected[1],) * 2):
+                    value = "TRUE" if audible else "FALSE"
+                    self.assertEqual(row.findtext("enabled"), value)
+                    self.assertEqual(row.findtext("clipitem/enabled"), value)
+                back = interchange.import_fcp7_xml(path)["tracks"]["audio"]
+                self.assertEqual(tuple(not t["mute"] for t in back), expected)
+                self.assertEqual(any("Solo" in w for w in interchange.export_warnings(p, ("pr_xml",))),
+                                 bool(solo))
+                self.assertEqual([t["solo"] for t in tracks], [i in solo for i in range(2)])
+
+    def test_pr_trimmed_solo_keeps_other_tracks_silent(self):
+        p = project()
+        p["tracks"]["audio"].append(dict(id="A3", path="empty.wav", solo=True,
+                                        duration_sec=.5, offset_sec=-1))
+        with TemporaryDirectory() as tmp:
+            path = interchange.export_fcp7_xml(p, Path(tmp) / "solo.xml")
+            xml = ET.parse(path)
+            rows = xml.findall("./sequence/media/audio/track")
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertEqual(row.findtext("clipitem/enabled"), "FALSE")
+                # PR may leave only the clip disabled after a track edit.
+                row.find("enabled").text = "TRUE"
+            xml.write(path, encoding="utf-8")
+            back = interchange.import_fcp7_xml(path)["tracks"]["audio"]
+            self.assertEqual([t["mute"] for t in back], [True])
+
     def test_pr_handle_warning_respects_shot_boundary_without_file_duration(self):
         p = project()
         a, b, _ = p["tracks"]["video"][0]["clips"]

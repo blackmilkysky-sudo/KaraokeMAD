@@ -16,6 +16,31 @@ import delivery
 
 
 class DeliveryAuditTests(unittest.TestCase):
+    def test_aac_fixed_delay_keeps_failure_and_recommends_pcm_check(self):
+        for offset in (-21.34, 21.34):
+            raw = dict(classification="fixed_offset", median_offset_ms=offset,
+                       windows=[dict(reliable=True, center_sec=t, offset_ms=offset) for t in (8, 27)])
+            for codec, fps, status, advise in (("aac", 60, "fail", True),
+                                                ("aac", 24, "pass", False),
+                                                ("pcm_s16le", 60, "fail", False)):
+                summary, findings = audit._summarize_drift(
+                    raw, frame_threshold_ms=1000 / fps, version_key="on", label="On", audio_codec=codec)
+                self.assertEqual(summary["status"], status)
+                self.assertEqual("无损混音" in summary["recommendation"], advise)
+                if advise:
+                    self.assertIn("偏晚" if offset < 0 else "偏早", findings[0]["message"])
+                    self.assertEqual(findings[0]["code"], "audio_offset_exceeds_frame")
+
+    def test_container_delay_replaces_obsolete_pcm_advice(self):
+        raw = dict(classification="fixed_offset", median_offset_ms=25, recommendation="音轨偏早",
+                   windows=[dict(reliable=True, offset_ms=25)])
+        corrected = audit._apply_av_start_offset(raw, .025)
+        self.assertNotIn("偏早", corrected["recommendation"])
+        corrected = audit._apply_av_start_offset(raw, .050)
+        self.assertIn("偏晚", corrected["recommendation"])
+        self.assertNotIn("偏早", corrected["recommendation"])
+        self.assertEqual(raw["windows"][0]["offset_ms"], 25)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

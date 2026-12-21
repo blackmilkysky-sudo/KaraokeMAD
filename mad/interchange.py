@@ -132,6 +132,8 @@ def export_warnings(project, targets):
         videos = project["media"]["videos"]
         fps = ir.fps_of(project)
         warnings.extend(_pr_dissolve_warnings(project, fps))
+        if any(t.get("solo") for t in project["tracks"]["audio"]):
+            warnings.append("PR XML 会将独听（Solo）转换为其他音轨静音。要继续调整独听状态，请保留原工程。")
         for track in project["tracks"]["audio"]:
             if _pr_audio_bounds(track, fps, project["duration_sec"]) is None:
                 warnings.append(f'PR XML 跳过音轨 {track["id"]}，偏移和裁剪后没有可写入的音频帧。')
@@ -510,7 +512,11 @@ def export_fcp7_xml(project: dict[str, Any], output_path: str | Path) -> Path:
     ET.SubElement(asc, "samplerate").text = str(sr)
 
     audio_meta = {a["path"]: a for a in proj["media"]["audios"]}
-    for a_idx, at in enumerate(proj["tracks"]["audio"]):
+    audio_tracks = proj["tracks"]["audio"]
+    # Match the monitor and AE even when the soloed track is muted or fully
+    # trimmed. A missing solo must never turn the rest of the mix back on.
+    has_solo = any(track.get("solo") for track in audio_tracks)
+    for a_idx, at in enumerate(audio_tracks):
         info = audio_meta.get(at.get("path"), {})
         stereo = info.get("channels", 2) >= 2
         file_id = f"file-a-{a_idx + 1}"
@@ -525,10 +531,12 @@ def export_fcp7_xml(project: dict[str, Any], output_path: str | Path) -> Path:
 
         track_number = len(audio_el.findall("track")) + 1
         atrack = ET.SubElement(audio_el, "track")
-        ET.SubElement(atrack, "enabled").text = "FALSE" if at.get("mute") else "TRUE"
+        muted = at.get("mute") or (has_solo and not at.get("solo"))
+        enabled = "FALSE" if muted else "TRUE"
+        ET.SubElement(atrack, "enabled").text = enabled
         aci = ET.SubElement(atrack, "clipitem", id=f"audioitem-{at['id']}")
         ET.SubElement(aci, "name").text = at.get("name") or at["id"]
-        ET.SubElement(aci, "enabled").text = "FALSE" if at.get("mute") else "TRUE"
+        ET.SubElement(aci, "enabled").text = enabled
         ET.SubElement(aci, "duration").text = str(dur_frames)
         a_rate = ET.SubElement(aci, "rate")
         ET.SubElement(a_rate, "timebase").text = str(timebase)
@@ -826,7 +834,8 @@ def import_fcp7_xml(xml_path: str | Path) -> dict[str, Any]:
                     gain_db = _linear_to_db(float(param.findtext("value") or 1.0))
                 except ValueError:
                     pass
-        mute = (atrack.findtext("enabled") or "TRUE").strip().upper() == "FALSE"
+        mute = any((node.findtext("enabled") or "TRUE").strip().upper() == "FALSE"
+                   for node in (atrack, aci))
         aid = f"A{a_idx}"
         audio_tracks.append(
             {

@@ -824,6 +824,7 @@ def _summarize_drift(
     frame_threshold_ms: float | None,
     version_key: str,
     label: str,
+    audio_codec: str = "",
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Translate an ``audio_drift`` report into audit status and structured findings.
 
@@ -862,9 +863,22 @@ def _summarize_drift(
         if frame_threshold_ms is not None and frame_threshold_ms > 0
         else []
     )
+    recommendation = str(raw_report.get("recommendation") or "")
     if exceeded_windows:
         drift_status = "fail"
         worst = max(exceeded_windows, key=lambda w: abs(float(w["offset_ms"])))
+        hint = ""
+        if (audio_codec.lower() == "aac" and classification == "fixed_offset"
+                and median_off is not None and abs(median_off) > frame_threshold_ms):
+            # The waveform alone cannot distinguish a late edit from a
+            # delay introduced by encoding or muxing.
+            direction = "偏晚" if median_off < 0 else "偏早"
+            hint = (
+                f"AAC 相对母带{direction}约 {abs(median_off):.2f} ms。"
+                "先从同一时间范围导出无损混音（WAV 或 AIFF）并核对母带。"
+                "若无损混音同步，请保留原画面，用无损混音重新封装并复测，避免重复调整时间线。"
+            )
+            recommendation = hint
         findings.append(
             {
                 "version": version_key,
@@ -873,7 +887,7 @@ def _summarize_drift(
                 "message": (
                     f"{label} 有 {len(exceeded_windows)}/{reliable_count} 个可靠窗口相对母带偏差超过 1 帧"
                     f"（单帧阈值 {frame_threshold_ms:.2f} ms，最大可靠偏差 {float(worst['offset_ms']):+.2f} ms，"
-                    f"位于 {worst['center_sec']}s 处）。"
+                    f"位于 {worst['center_sec']}s 处）。{hint}"
                 ),
             }
         )
@@ -992,7 +1006,7 @@ def _summarize_drift(
         "splice_between_sec": raw_report.get("splice_between_sec"),
         "reliable_windows": reliable_windows,
         "windows": windows,
-        "recommendation": str(raw_report.get("recommendation") or ""),
+        "recommendation": recommendation,
     }
     return summary, findings
 
@@ -1029,6 +1043,13 @@ def _apply_av_start_offset(
     if abs(delta_ms) >= 0.5:
         rec = str(raw_report.get("recommendation") or "")
         med = adjusted.get("median_offset_ms")
+        if med is not None and adjusted.get("classification") == "fixed_offset":
+            # Advice calculated from decoded PCM alone may now have the
+            # wrong sign, or suggest correcting a delay already cancelled by PTS.
+            rec = "请按成片播放时间核对同步。"
+            if abs(med) > 5:
+                direction = "偏晚" if med < 0 else "偏早"
+                rec = f"成片音频{direction}，请核对音轨起点。"
         note = (
             f"已计入容器音视频首包偏移（音频相对视频起点 {delta_ms:+.2f} ms，"
             f"合并后中位偏移 {float(med):+.2f} ms）。"
@@ -1392,6 +1413,7 @@ def inspect_versions(
                                 frame_threshold_ms=frame_thresh,
                                 version_key=key,
                                 label=label,
+                                audio_codec=str(media["audio"].get("codec") or ""),
                             )
                             if media.get("av_start_offset_sec") is None and media.get("has_video"):
                                 if drift_summary["status"] == "pass":
