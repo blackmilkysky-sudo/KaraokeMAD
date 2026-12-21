@@ -59,44 +59,61 @@ def _pr_audio_bounds(track, fps, fallback_duration):
     return max(0, first + round(delay * fps)), first, last
 
 
-def _pr_dissolve_warnings(project, fps):
+def _pr_dissolves(project, clips, fps):
+    """Yield incoming clip index, requested frames, usable handle and XML length."""
     videos = project["media"]["videos"]
-    shortages = []
     library = None
-    has_transition = False
-    for track in project["tracks"]["video"]:
-        for left, right in zip(track["clips"], track["clips"][1:]):
-            requested = transition_frames(left, right, fps, fps)
-            if not requested:
-                continue
-            has_transition = True
-            if not 0 <= left["source"] < len(videos):
-                continue
-            video = videos[left["source"]]
-            if not _pr_retime_supported(left, video, fps):
-                continue
-            length = video.get("duration_frames")
-            if left.get("shot"):
-                if library is None:
-                    library = ir.load_shot_library(project)
-                shot = library.get(left["shot"])
-                if (shot and shot.get("source") == left["source"]
-                        and shot["start"] <= left["frame"] < shot["end"]):
-                    length = min(length, shot["end"]) if length else shot["end"]
-            if not length:
-                continue
-            # Match the snapped PR in-point. Count only complete frames
-            # inside the file, not the rounded-up virtual speed graph end.
+    for i, (left, right) in enumerate(zip(clips, clips[1:]), 1):
+        requested = transition_frames(left, right, fps, fps)
+        if not requested:
+            continue
+        video = videos[left["source"]] if 0 <= left["source"] < len(videos) else None
+        if not video or not _pr_retime_supported(left, video, fps):
+            yield i, requested, None, requested
+            continue
+        limit = video.get("duration_frames")
+        inside_file = False
+        if left.get("shot"):
+            if library is None:
+                library = ir.load_shot_library(project)
+            shot = library.get(left["shot"])
+            if (shot and shot.get("source") == left["source"]
+                    and shot["start"] <= left["frame"] < shot["end"]
+                    and (not limit or shot["end"] < limit)):
+                limit = shot["end"]
+                inside_file = True
+        available = None
+        written = requested
+        if limit:
+            # Premiere holds at EOF, but samples straight through an internal
+            # shot boundary. Use the same snapped in-point as _write_pr_retime.
             speed = float(left.get("speed", 1))
             start = round(left["frame"] / speed)
-            available = max(0, math.floor(length / speed + 1e-7) - start - left["length"])
-            if available < requested:
-                shortages.append(f'{left["id"]} → {right["id"]}（切点 F{right["start"]}，需 {requested} 帧，余 {available} 帧）')
+            available = max(0, math.floor(limit / speed + 1e-7) - start - left["length"])
+            if inside_file and available < requested:
+                written = available if available >= 2 else 0
+        yield i, requested, available, written
+
+
+def _pr_dissolve_warnings(project, fps):
+    shortages = []
+    has_transition = False
+    for track in project["tracks"]["video"]:
+        clips = track["clips"]
+        for i, requested, available, written in _pr_dissolves(project, clips, fps):
+            has_transition = True
+            if available is None or available >= requested:
+                continue
+            left, right = clips[i - 1], clips[i]
+            action = "保留原时长，文件末尾可能停帧"
+            if written < requested:
+                action = f"缩短至 {written} 帧" if written else "改为硬切"
+            shortages.append(f'{left["id"]} → {right["id"]}（切点 F{right["start"]}，需 {requested} 帧，余 {available} 帧）{action}')
     if not has_transition:
         return []
     messages = ["PR 原生叠化从切点开始，需检查前镜尾部余量。PR 不会自动按镜头库放慢尾部。"]
     if shortages:
-        messages.append(f"有 {len(shortages)} 处前镜剩余画面不足，可能停帧或串入下一镜。请缩短叠化或调整源入点。"
+        messages.append(f"PR XML 有 {len(shortages)} 处前镜剩余画面不足，原工程不变。"
                         + "、".join(shortages[:5]) + ("等" if len(shortages) > 5 else ""))
     return messages
 
@@ -396,6 +413,7 @@ def export_fcp7_xml(project: dict[str, Any], output_path: str | Path) -> Path:
     defined_files: set[str] = set()
     videos = proj["media"]["videos"]
     vclips = proj["tracks"]["video"][0]["clips"] if proj["tracks"]["video"] else []
+    dissolves = {i: written for i, _, _, written in _pr_dissolves(proj, vclips, fps)}
 
     for idx, c in enumerate(vclips):
         src_idx = int(c.get("source", 0))
@@ -403,7 +421,7 @@ def export_fcp7_xml(project: dict[str, Any], output_path: str | Path) -> Path:
         file_id = f"file-v-{src_idx + 1}"
 
         # Optional cross-dissolve transition between previous clip and this clip
-        trans_frames = transition_frames(vclips[idx - 1], c, fps, fps) if idx else 0
+        trans_frames = dissolves.get(idx, 0)
         if trans_frames:
             ti = ET.SubElement(vtrack, "transitionitem")
             ET.SubElement(ti, "start").text = str(c["start"])

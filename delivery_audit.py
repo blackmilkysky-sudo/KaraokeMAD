@@ -1132,6 +1132,7 @@ def inspect_versions(
             }
         )
         for key in requested:
+            _check_cancelled(cancel_fn)
             out_val = outputs.get(key)
             mst_val = masters.get(key)
             out_p = Path(out_val) if out_val else None
@@ -1146,6 +1147,16 @@ def inspect_versions(
                         "severity": "fail",
                         "code": "missing_output",
                         "message": f"缺少要求的版本成片：{VERSIONS[key]}。",
+                    }
+                )
+            if not mst_p or not mst_p.is_file():
+                ver_status = "fail"
+                findings.append(
+                    {
+                        "version": key,
+                        "severity": "fail",
+                        "code": "missing_master",
+                        "message": f"缺少 {VERSIONS[key]} 对应的母带音频文件，无法核对音轨同步。",
                     }
                 )
             versions_out[key] = {

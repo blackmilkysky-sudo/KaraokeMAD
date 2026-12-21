@@ -529,6 +529,13 @@ def detect_tool_path(spec: ToolSpec, saved_overrides: dict[str, str] | None = No
     return ""
 
 
+def _uses_portable_python(executable: str) -> bool:
+    runtime = Path(__file__).resolve().parent / "runtime"
+    python = Path(executable).resolve()
+    return (python.parent == runtime and python.name.lower() in {"python.exe", "pythonw.exe"}
+            and python.is_file())
+
+
 def detect_environment(saved_overrides: dict[str, str] | None = None) -> dict[str, Any]:
     """Inspect bundled Python, FFmpeg, ONNX runtime providers, AI models, and external NLE tools."""
     overrides = dict(saved_overrides or {})
@@ -574,7 +581,7 @@ def detect_environment(saved_overrides: dict[str, str] | None = None) -> dict[st
         "python": {
             "executable": str(Path(sys.executable).resolve()),
             "version": sys.version.split()[0],
-            "portable": (Path(__file__).resolve().parent / "runtime").is_dir(),
+            "portable": _uses_portable_python(sys.executable),
         },
         "ffmpeg": {
             "path": ffmpeg_path,
@@ -599,8 +606,8 @@ def runtime_guidance(env: dict[str, Any] | None = None) -> list[dict[str, str]]:
         items.append({
             "key": "portable_python",
             "severity": "warn",
-            "title": "未检测到便携运行时 (runtime/)",
-            "detail": "当前通过系统 Python 启动；建议从 Releases 下载完整便携压缩包（非 Source code 源码包），以免缺少依赖或冲突。",
+            "title": "当前未使用内置 Python",
+            "detail": "请用便携包内的启动脚本打开程序。若缺少 runtime 目录或解释器，请从 Releases 下载完整便携压缩包。",
             "url": PORTABLE_RELEASE_URL,
         })
 

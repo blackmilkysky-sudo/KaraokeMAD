@@ -25,6 +25,23 @@ class DeliveryAuditTests(unittest.TestCase):
         subprocess.run([delivery.get_ffmpeg_exe(), '-nostdin', '-v', 'error', *args], check=True,
                        cwd=self.root, creationflags=delivery.FLAGS)
 
+    def test_missing_ffmpeg_still_reports_missing_master_per_version(self):
+        video = self.root / "video.mp4"
+        master = self.root / "master.wav"
+        video.touch()
+        master.touch()
+        with patch.object(audit, "_resolve_ffmpeg", return_value=None):
+            report = audit.inspect_versions(
+                {"on": video, "off": video},
+                {"on": master, "off": self.root / "absent.wav", "chorus": self.root},
+            )
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual({k: v["status"] for k, v in report["versions"].items()},
+                         {"on": "review", "off": "fail", "chorus": "fail"})
+        self.assertCountEqual([(f["version"], f["code"]) for f in report["findings"]],
+                              [("all", "missing_ffmpeg"), ("off", "missing_master"),
+                               ("chorus", "missing_output"), ("chorus", "missing_master")])
+
     def test_missing_corrupt_and_cancel(self):
         p = self.root/'bad.mp4'
         p.write_bytes(b'bad')

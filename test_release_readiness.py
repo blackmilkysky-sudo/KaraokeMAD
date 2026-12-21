@@ -15,6 +15,44 @@ from mad.project_compare import compare_projects
 
 
 class ReleaseReadiness(unittest.TestCase):
+    def test_release_rejects_missing_or_reversed_roadmap_boundaries(self):
+        start, end = "## 12 项验收清单", "## 历史执行记录 · 2026"
+        with TemporaryDirectory() as tmp:
+            guide = Path(tmp) / "ROADMAP.md"
+            for text in (start + "\ninternal", end + "\n" + start,
+                         start + "\n\n" + end, "see " + start + "\ntext\n" + end):
+                guide.write_text(text, encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "ROADMAP"):
+                    build_release._roadmap_bytes(guide)
+            guide.write_text(f"private\n{start}\npublic\n{end}\nprivate", encoding="utf8")
+            self.assertEqual(build_release._roadmap_bytes(guide), f"{start}\npublic\n".encode())
+
+    def test_portable_python_requires_the_running_bundled_interpreter(self):
+        import workflow_state as ws
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "歌紡ぎ portable"
+            runtime = root / "runtime"
+            runtime.mkdir(parents=True)
+            with patch.object(ws, "__file__", str(root / "workflow_state.py")):
+                self.assertFalse(ws._uses_portable_python(str(runtime / "python.exe")))
+                for name in ("python.exe", "pythonw.exe"):
+                    (runtime / name).touch()
+                    self.assertTrue(ws._uses_portable_python(str(runtime / name)))
+                (root / "python.exe").touch()
+                self.assertFalse(ws._uses_portable_python(str(root / "python.exe")))
+
+    def test_release_omits_nested_tests_and_requires_vocabulary(self):
+        tracked = b"qt_ui/main.py\0qt_ui/test_example.py\0mad/test_clip.py\0"
+        with patch.object(build_release.subprocess, "check_output", return_value=tracked), \
+                patch.object(build_release, "RUNTIME_TREES", ()):
+            members = set(build_release.release_files())
+        self.assertIn(Path("qt_ui/main.py"), members)
+        self.assertNotIn(Path("qt_ui/test_example.py"), members)
+        self.assertNotIn(Path("mad/test_clip.py"), members)
+        with patch.object(build_release, "release_files", return_value=[]):
+            _, report = build_release.inspect_release()
+        self.assertIn("models/vocab.json", json.dumps(report["errors"]))
+
     def test_portable_launchers_only_use_local_python(self):
         root = build_release.ROOT
         main = (root / "启动歌紡ぎ.cmd").read_text(encoding="utf8")

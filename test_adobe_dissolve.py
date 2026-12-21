@@ -31,6 +31,40 @@ class AdobeDissolveTest(unittest.TestCase):
                 warnings = interchange.export_warnings(p, ("pr_xml",))
             self.assertEqual(any("切点 F96，需 8 帧，余 1 帧" in w for w in warnings), warn)
 
+    def test_pr_limits_native_overlap_without_rewriting_the_edit(self):
+        p = project()
+        a, b, _ = p["tracks"]["video"][0]["clips"]
+        a.update(frame=10, shot="shot", speed=1.)
+        b.update(transition_in=8)
+        for end, expected in ((106, 0), (107, 0), (108, 2), (111, 5), (114, 8)):
+            library = {"shot": dict(source=0, start=8, end=end)}
+            with self.subTest(end=end), TemporaryDirectory() as tmp, \
+                    patch.object(ir, "load_shot_library", return_value=library):
+                path = interchange.export_fcp7_xml(p, Path(tmp) / "cut.xml")
+                track = ET.parse(path).find("./sequence/media/video/track")
+                transitions = [(int(t.findtext("start")), int(t.findtext("end")))
+                               for t in track.findall("transitionitem")]
+                self.assertEqual(transitions, [(96, 96 + expected)] if expected else [])
+                self.assertEqual(track.findall("clipitem")[1].findtext("start"), "96")
+                self.assertEqual(interchange.import_fcp7_xml(path)["tracks"]["video"][0]
+                                 ["clips"][1]["transition_in"], 8)
+                messages = interchange.export_warnings(p, ("pr_xml",))
+                self.assertEqual(any("改为硬切" in w for w in messages), expected == 0)
+                self.assertEqual(any("缩短至" in w for w in messages), 0 < expected < 8)
+                self.assertEqual(interchange.ae_video_plan(p)[1]["blend"], 8)
+
+    def test_pr_handles_use_snapped_retimed_source(self):
+        p = project()
+        a, b, _ = p["tracks"]["video"][0]["clips"]
+        a.update(frame=19, speed=1.2, shot="shot")
+        b.update(transition_in=8)
+        # PR in = round(19/1.2) = 16, out = 112. The shot ends at source
+        # frame 139, allowing floor(139/1.2) - 112 = 3 full overlap frames.
+        library = {"shot": dict(source=0, start=0, end=139)}
+        with TemporaryDirectory() as tmp, patch.object(ir, "load_shot_library", return_value=library):
+            xml = interchange.export_fcp7_xml(p, Path(tmp) / "retime.xml")
+            self.assertEqual(ET.parse(xml).findtext(".//transitionitem/end"), "99")
+
     def test_pr_audio_delay_stays_within_half_frame(self):
         for fps in (24000 / 1001, 25, 60):
             for start in (0., .01, .49, .51, 1.49, 2.51, 8.49):

@@ -45,7 +45,7 @@ def release_files():
         if not (ROOT / name).is_file():
             raise FileNotFoundError(name)
     for name in sorted(names):
-        if not name or name.startswith((".", "test_", "tools/")):
+        if not name or name.startswith((".", "test_", "tools/")) or Path(name).match("test_*.py"):
             continue
         if name.startswith("docs/") and Path(name).name not in GUIDES:
             continue
@@ -75,13 +75,25 @@ def inspect_release():
         src = ROOT / rel
         if not src.is_file() or src.resolve() != src:
             raise ValueError(f"Missing or redirected input: {rel}")
+        if rel.as_posix() == "docs/ROADMAP.md":
+            _roadmap_bytes(src)
         entries.append((rel.as_posix(), src.stat().st_size))
     required = REQUIRED_MODULES | {"models/" + model for model in MODELS}
     for directory in ("", "mad", "qt_ui"):
         required.update(p.relative_to(ROOT).as_posix() for p in (ROOT/directory).glob("*.py")
                         if not p.name.startswith("test_"))
-    required.update({"app.py", "runtime/python.exe", "启动歌紡ぎ.cmd"})
+    required.update({"app.py", "runtime/python.exe", "启动歌紡ぎ.cmd", "models/vocab.json"})
     return members, audit_inventory(entries, sorted(required))
+
+
+def _roadmap_bytes(src):
+    """Never include engineering notes when a public section marker changes."""
+    text = src.read_text(encoding="utf-8-sig")
+    start = re.search(r"^## 12 项验收清单[ \t]*$", text, re.MULTILINE)
+    end = re.search(r"^## 历史执行记录(?:[ \t].*)?$", text, re.MULTILINE)
+    if not start or not end or start.end() >= end.start() or not text[start.end():end.start()].strip():
+        raise ValueError("ROADMAP 发布范围无效，请检查「12 项验收清单」和「历史执行记录」标题及正文。")
+    return text[start.start():end.start()].encode("utf8")
 
 
 def _source_revision():
@@ -201,9 +213,7 @@ def build(tag, *, output_dir=None):
                 sha = hashlib.sha256()
                 if rel.as_posix() == "docs/ROADMAP.md":
                     # Keep historical engineering handoffs out of the binary distribution.
-                    guide = src.read_text(encoding="utf8")
-                    text = "## 12 项验收清单" + guide.split("## 12 项验收清单", 1)[1].split("## 历史执行记录", 1)[0]
-                    data = text.encode("utf8")
+                    data = _roadmap_bytes(src)
                     entries.append(_write_bytes_entry(archive, name, data, now_tuple))
                 else:
                     info = zipfile.ZipInfo.from_file(src, name)
