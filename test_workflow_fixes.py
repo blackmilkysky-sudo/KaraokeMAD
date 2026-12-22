@@ -407,6 +407,16 @@ class TestWorkflowFixes(unittest.TestCase):
             image = _preview_effects(pm, dict(length=24, effect=effect), frame, 24).toImage()
             self.assertEqual(image.pixelColor(40, 20), QtGui.QColor(color))
 
+    def test_mixed_japanese_latin_timed_word_roundtrip(self):
+        src = "[01:09.96]準[01:10.42]備[01:10.60]ＯＫ！[01:10.68]\n[01:15.31]Ah [01:16.63]彼[01:17.24]方[01:17.63]\n"
+        doc = at.parse_lrc_document(src, lang="ja")
+        self.assertEqual(at.render_lrc_document(doc), src)
+        words = [(t.text, t.start, t.end) for l in doc.lines for t in l.tokens if t.start is not None]
+        self.assertIn(("ＯＫ", 70.6, 70.68), words)
+        self.assertIn(("Ah", 75.31, 76.63), words)
+        separate = at.parse_lrc_document("[00:01.00]O[00:01.20]K[00:01.50]", lang="ja")
+        self.assertEqual([t.start for t in separate.lines[0].tokens], [1., 1.2])
+
     def test_neighbor_click_preserves_token_and_playback(self):
         wb = SyllableRibbonWorkbench(context=ws.ProjectContext(), shell=Mock())
         self.addCleanup(wb.cleanup)
@@ -415,6 +425,12 @@ class TestWorkflowFixes(unittest.TestCase):
             "[00:04.00]え[00:04.50]お[00:05.00]\n"
         )
         wb._refresh_line_list()
+        wb.select_line(1)
+        wb.ribbon.view_start, wb.ribbon.view_end = 2.4, 5.7
+        wb._step_line(-1)
+        self.assertEqual(wb.current_line_idx, 0)
+        self.assertEqual((wb.ribbon.view_start, wb.ribbon.view_end), (2.4, 5.7))
+        self.assertEqual(wb.ribbon.playhead_sec, 4.0)
         wb.audio_path = "dummy.wav"
         wb.ribbon.resize(900, 220)
         for mode in ("paused", "single", "auto_next", "continuous"):
@@ -428,6 +444,7 @@ class TestWorkflowFixes(unittest.TestCase):
                     wb.toggle_play_line()
                 play.reset_mock()
                 wb.ribbon.view_start = 1.0
+                old_view = wb.ribbon.view_start, wb.ribbon.view_end
                 pos = QtCore.QPointF(wb.ribbon._sec_to_x(2.75), wb.ribbon.RIBBON_Y + 40)
                 left = QtCore.Qt.MouseButton.LeftButton
                 wb.ribbon.mousePressEvent(QtGui.QMouseEvent(
@@ -435,6 +452,7 @@ class TestWorkflowFixes(unittest.TestCase):
                     QtCore.Qt.KeyboardModifier.NoModifier))
                 self.assertEqual((wb.current_line_idx, wb.ribbon.selected_idx), (0, 1))
                 self.assertEqual(wb.ribbon.playhead_sec, 2.5)
+                self.assertEqual((wb.ribbon.view_start, wb.ribbon.view_end), old_view)
                 self.assertEqual(wb._play_timer.isActive(), mode != "paused")
                 if mode == "paused":
                     play.assert_not_called()
@@ -500,7 +518,7 @@ class TestWorkflowFixes(unittest.TestCase):
             self.assertIsNotNone(play.call_args.args[2])
             wb.sw_continuous.setChecked(True, animate=False)
             self.assertEqual(play.call_args.args, ("dummy.wav", 5.3, None))
-            wb.sw_slow.setChecked(True, animate=False)
+            wb.speed_combo.setCurrentIndex(wb.speed_combo.findData(0.75))
             play.assert_called_with("dummy.wav", 5.3, None, speed=0.75)
             self.assertEqual(wb._play_mode, "continuous")
             self.assertIsNone(wb._play_stop_sec)
@@ -2032,11 +2050,12 @@ class TestWorkflowFixes(unittest.TestCase):
         # 3. Step 4 & Step 5 volume slider + multi-speed UI controls stay synced
         ctx = ws.ProjectContext()
         wb = SyllableRibbonWorkbench(ctx, Mock())
-        wb.sw_slow.setChecked(True, animate=False)
+        self.assertFalse(hasattr(wb, "sw_slow"))
+        wb.speed_combo.setCurrentIndex(wb.speed_combo.findData(0.75))
         self.assertAlmostEqual(wb.current_play_speed(), 0.75, places=2)
         wb.speed_combo.setCurrentIndex(wb.speed_combo.findData(1.25))
         self.assertAlmostEqual(wb.current_play_speed(), 1.25, places=2)
-        self.assertFalse(wb.sw_slow.isChecked())
+        self.assertEqual(wb.speed_combo.currentText(), "1.25×")
         wb.vol_slider.setValue(45)
         self.assertAlmostEqual(wb._player.volume, 0.45, places=2)
         wb.cleanup()

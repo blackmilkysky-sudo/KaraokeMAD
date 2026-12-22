@@ -234,7 +234,7 @@ class TestGeminiBatch10(unittest.TestCase):
             clock[0] += 36
             self.assertFalse(wb._player.is_playing)
             count = len(played_windows)
-            wb.sw_slow.setChecked(True, animate=False)
+            wb.speed_combo.setCurrentIndex(wb.speed_combo.findData(0.75))
             self.assertFalse(wb._play_timer.isActive())
             self.assertAlmostEqual(wb.ribbon.playhead_sec, 35.0)
             self.assertEqual(len(played_windows), count)

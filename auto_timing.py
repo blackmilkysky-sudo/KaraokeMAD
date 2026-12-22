@@ -230,10 +230,12 @@ def parse_lrc_document(text: str, *, lang: str = "auto", en_unit: str = "word") 
                     k = char_kana[plain_cursor] if plain_cursor < len(char_kana) else _spoken_kana_for_char(seg_text, seg_text)
                     tokens.append(TimedToken(text=seg_text, start=t_val, end=next_t, kana=k, confidence=1.0, manual=True))
                     plain_cursor += 1
-                elif line_lang in ("en", "ko", "zh") and re.fullmatch(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*[\s.,!?;:\"'()（）]*", seg_text):
-                    # Preserve single word-timed English token (with optional trailing space/punct)
-                    m_w = re.match(r"([A-Za-z]+(?:['’\-][A-Za-z]+)*)(.*)", seg_text)
-                    assert m_w is not None
+                elif (m_w := re.fullmatch(
+                    r"([（(]?[A-Za-zＡ-Ｚａ-ｚ]+(?:['’\-][A-Za-zＡ-Ｚａ-ｚ]+)*)([\s.,!?;:\"'()（）！？，。]*)",
+                    seg_text,
+                )):
+                    # A single timed Latin word stays together even inside a Japanese
+                    # line. Explicit per-letter tags are still separate segments.
                     word_s, tail_s = m_w.group(1), m_w.group(2)
                     tokens.append(TimedToken(text=word_s, start=t_val, end=next_t, kana="", confidence=1.0, manual=True))
                     plain_cursor += len(word_s)

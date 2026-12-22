@@ -340,7 +340,7 @@ class VisionTests(unittest.TestCase):
         cfg=dict(videos=[str(self.src)],audio=str(self.src),output=str(self.root/'out'),vision=options)
         with patch.object(engine,'prepare',side_effect=lambda path,*_:Path(path)), \
                 patch.object(engine,'lyric_lines',return_value=[(2.1,'雨',[2.1]),(4.1,'蝴蝶',[4.1,4.2])]), \
-                patch.object(engine,'timing',return_value=(6,.5,0,np.ones(610))), \
+                patch.object(engine,'timing',return_value=(6,.5,0,np.ones(610),None)), \
                 patch.object(engine,'boundaries',return_value=[0,48,96,144]):
             def sequence():
                 job=workflow.build(cfg,lambda _:None)
@@ -379,7 +379,7 @@ class VisionTests(unittest.TestCase):
         cfg=dict(assets=rows,audio=str(self.src),output=str(self.root/'out'),vision=opts)
         with patch.object(engine,'prepare',side_effect=lambda path,*_:Path(path)), \
                 patch.object(engine,'scan',return_value=[dict(start=0,end=80,motion=1)]), \
-                patch.object(engine,'timing',return_value=(6,.5,0,np.ones(610))), \
+                patch.object(engine,'timing',return_value=(6,.5,0,np.ones(610),None)), \
                 patch.object(engine,'boundaries',return_value=[0,48,96,144]), \
                 patch.object(vision,'Analyzer',side_effect=AssertionError):
             job=workflow.build(cfg,lambda _:None)

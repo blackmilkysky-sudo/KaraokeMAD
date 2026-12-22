@@ -151,6 +151,8 @@ def exclusion_plan(project,library,keys):
     for key in keys:
         if key not in library:
             raise ValueError('所选片段缺少镜头编号')
+        if library[key].get('held_from'):
+            raise ValueError(f"镜头 {key} 是定格片尾，请在原素材中复核镜头 {library[key]['held_from']}")
         if key in locked or plan['assets'][library[key]['source']]['role'] in ('intro','outro','at'):
             raise ValueError(f'镜头 {key} 已锁定或指定用途，请先调整原方案')
     plan['vision']=shot_vision.merge_reviews(plan['vision'],library,{key:{'skip':True} for key in keys})

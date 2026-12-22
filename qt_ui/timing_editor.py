@@ -228,6 +228,21 @@ class _SyllableRibbonCanvas(QtWidgets.QWidget):
         cw = max(12.0, x1 - x0)
         return QtCore.QRectF(x0, self.RIBBON_Y, cw, self.RIBBON_H)
 
+    def _draw_token_text(self, p, rect, text):
+        """Keep short words readable without widening their timing hit area."""
+        box = rect.adjusted(1, 22, -1, -23)
+        font = p.font()
+        width = p.fontMetrics().horizontalAdvance(text)
+        if width > box.width():
+            font.setPixelSize(max(10, int(p.fontMetrics().height() * 0.75 * box.width() / width)))
+            p.setFont(font)
+            if p.fontMetrics().horizontalAdvance(text) > box.width():
+                if 1 < len(text) <= 3 and not text.isspace():
+                    text = "\n".join(text)
+                elif len(text) > 3:
+                    text = "…"
+        p.drawText(box, QtCore.Qt.AlignmentFlag.AlignCenter, text)
+
     def _visible_neighbor_lines(self) -> list[tuple[int, at.TimedLine]]:
         """Return other timed lines overlapping the current visible [view_start, view_end] window."""
         out: list[tuple[int, at.TimedLine]] = []
@@ -379,7 +394,7 @@ class _SyllableRibbonCanvas(QtWidgets.QWidget):
                     ch_pt = 13 if cw >= 22.0 else (10 if cw >= 16.0 else 8)
                     p.setFont(QtGui.QFont("BIZ UDPGothic", ch_pt, QtGui.QFont.Weight.DemiBold))
                     p.setPen(QtGui.QColor(226, 239, 255, 190))
-                    p.drawText(QtCore.QRectF(rx0, self.RIBBON_Y + 24, cw, 34), QtCore.Qt.AlignmentFlag.AlignCenter, n_tok.text)
+                    self._draw_token_text(p, rect, n_tok.text)
                     p.setFont(QtGui.QFont("Cascadia Mono", 7.5))
                     p.setPen(QtGui.QColor(143, 180, 220, 145))
                     p.drawText(QtCore.QRectF(rx0, self.RIBBON_Y + 62, cw, 18), QtCore.Qt.AlignmentFlag.AlignCenter, f"{n_st:.2f}")
@@ -453,7 +468,7 @@ class _SyllableRibbonCanvas(QtWidgets.QWidget):
             ch_pt = 14 if cw >= 22.0 else (11 if cw >= 16.0 else 9)
             p.setFont(QtGui.QFont("BIZ UDPGothic", ch_pt, QtGui.QFont.Weight.Bold))
             p.setPen(QtGui.QColor("#F4F9FF"))
-            p.drawText(QtCore.QRectF(x0, self.RIBBON_Y + 24, cw, 34), QtCore.Qt.AlignmentFlag.AlignCenter, tok.text)
+            self._draw_token_text(p, rect, tok.text)
 
             # Bottom ms stamp
             p.setFont(QtGui.QFont("Cascadia Mono", 7.5))
@@ -641,7 +656,15 @@ class _SyllableRibbonCanvas(QtWidgets.QWidget):
             self.update()
             return
 
-        kind, _ = self._hit_test(pos.x(), pos.y())
+        kind, hit = self._hit_test(pos.x(), pos.y())
+        label = ""
+        if kind == "neighbor_line":
+            line_idx, token_idx = hit
+            label = self.all_lines[line_idx].tokens[token_idx].text
+        elif self.line and kind in ("edge_start", "edge_end", "capsule", "capsule_untimed"):
+            label = self.line.tokens[hit].text
+        if label != self.toolTip():
+            self.setToolTip(label)
         if kind in ("edge_start", "edge_end"):
             self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
         elif kind in ("capsule", "capsule_untimed"):
@@ -960,9 +983,8 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         self.btn_stamp = PillButton("打标 (Enter)", variant="soft", parent=right_card)
         self.btn_stamp.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.btn_stamp.clicked.connect(self.stamp_current_token)
-        self.sw_slow = ToggleSwitch(False, "0.75× 慢速", "", right_card)
-        self.sw_slow.toggled.connect(self._on_slow_switch_toggled)
         self.speed_combo = QtWidgets.QComboBox(right_card)
+        self.speed_combo.setAccessibleName("试听倍速")
         self.speed_combo.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.speed_combo.setToolTip("试听倍速（保留音高，支持 0.5× / 0.75× / 1.0× / 1.25×）")
         for sp_val in (0.5, 0.75, 1.0, 1.25):
@@ -980,7 +1002,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
         aud_row.addWidget(self.play_btn)
         aud_row.addWidget(self.btn_stamp)
-        aud_row.addWidget(self.sw_slow)
+        aud_row.addWidget(QtWidgets.QLabel("倍速", right_card))
         aud_row.addWidget(self.speed_combo)
         aud_row.addWidget(self.vol_lbl)
         aud_row.addWidget(self.vol_slider)
@@ -1707,7 +1729,11 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
                     self.ribbon.ensure_playhead_visible(cur)
                     self.ribbon.update()
                     return
-            self.select_line(idx)
+            target = self.doc.lines[idx] if 0 <= idx < len(self.doc.lines) else None
+            keep_view = (not was_playing and target is not None and target.start_sec is not None
+                         and target.start_sec < self.ribbon.view_end
+                         and (target.end_sec or target.start_sec) > self.ribbon.view_start)
+            self.select_line(idx, keep_view=keep_view)
             if was_playing and (self.sw_continuous.isChecked() or self.sw_auto_next.isChecked()):
                 self._start_playback_for_current_mode(from_line_start=True)
 
@@ -1753,13 +1779,18 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         if seek and was_playing:
             self._start_playback_for_current_mode()
 
-    def select_line(self, idx: int) -> None:
+    def select_line(self, idx: int, *, keep_view: bool = False) -> None:
         if not (0 <= idx < len(self.doc.lines)):
             self.current_line_idx = -1
             self.ribbon.set_line(None)
             return
         self.stop_play()
-        self._focus_line_ui(idx, preserve_playhead=False)
+        view = self.ribbon.view_start, self.ribbon.view_end
+        start = self.doc.lines[idx].start_sec
+        self._focus_line_ui(idx, preserve_playhead=keep_view and start is not None and start < view[0])
+        if keep_view:
+            self.ribbon.view_start, self.ribbon.view_end = view
+            self.ribbon.update()
 
     def _step_line(self, delta: int) -> None:
         if not self.doc.lines:
@@ -2173,20 +2204,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             self.sw_continuous.setChecked(False, animate=True)
         self._sync_play_mode()
 
-    def _on_slow_switch_toggled(self, checked: bool) -> None:
-        target = 0.75 if checked else 1.0
-        idx = self.speed_combo.findData(target)
-        if idx >= 0 and self.speed_combo.currentIndex() != idx:
-            with QtCore.QSignalBlocker(self.speed_combo):
-                self.speed_combo.setCurrentIndex(idx)
-        self._sync_play_mode(speed_changed=True)
-
     def _on_speed_combo_changed(self, _index: int = 0) -> None:
-        sp = self.current_play_speed()
-        want_slow = abs(sp - 0.75) < 0.01
-        if self.sw_slow.isChecked() != want_slow:
-            with QtCore.QSignalBlocker(self.sw_slow):
-                self.sw_slow.setChecked(want_slow, animate=False)
         self._sync_play_mode(speed_changed=True)
 
     def _on_volume_changed(self, val: int) -> None:
@@ -2198,7 +2216,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         val = self.speed_combo.currentData() if hasattr(self, "speed_combo") else None
         if isinstance(val, (int, float)) and val > 0:
             return float(val)
-        return 0.75 if self.sw_slow.isChecked() else 1.0
+        return 1.0
 
     def _sync_play_mode(self, *, speed_changed: bool = False) -> None:
         if not self._play_timer.isActive():

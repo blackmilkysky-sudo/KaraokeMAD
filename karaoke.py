@@ -137,7 +137,11 @@ def windows(lines):
         begin = max(0, line.start-150, lines[i-2].end if i >= 2 else 0)
         if begin > line.start:
             raise ValueError(f'第 {line.number} 行与前两行重叠，请调整时间或分轨')
-        end = min(line.end+55, lines[i+2].start if i+2 < len(lines) else line.end+55)
+        # Rows alternate. Release this row when its next preview begins, not
+        # when the next lyric starts singing. Never cut a sung syllable short.
+        end = line.end + 55
+        if i + 2 < len(lines):
+            end = min(end, max(line.end, lines[i+2].start - 150))
         yield begin, end
 
 

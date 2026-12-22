@@ -15,6 +15,16 @@ import ae_lyrics as ae
 class TestAeLyricsTimeline(unittest.TestCase):
     """Tests for pure timeline & proportional width keyframe construction (Stage 1)."""
 
+    def test_fast_same_row_preview_does_not_cover_previous_lyric(self):
+        text = ("[01:07.97]声[01:09.85]\n[01:09.96]準[01:10.42]備[01:10.60]ＯＫ！[01:10.68]\n"
+                "[01:11.04]来[01:11.30]い[01:11.44]\n")
+        rows = ae.build_ae_timeline(text, fps=60)["lines"]
+        self.assertEqual(rows[0]["y"], rows[2]["y"])
+        self.assertLessEqual(rows[0]["end"], rows[2]["begin"])
+        self.assertGreaterEqual(rows[0]["end"], 69.85)
+        self.assertLess(rows[2]["begin"], rows[2]["start"])
+        self.assertEqual(rows[1]["line_end"], 70.68)
+
     def test_inter_syllable_pause_holds_progress_and_line_end_time(self) -> None:
         # Run 1: "夢" [1.00..1.50], Pause "" [1.50..3.00], Run 2: "恋" [3.00..4.00]
         lrc = "[00:01.00]夢[00:01.50][00:03.00]恋[00:04.00]\n"

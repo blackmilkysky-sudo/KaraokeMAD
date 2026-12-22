@@ -524,6 +524,8 @@ def merge_reviews(options,library,updates):
     for key,manual in updates.items():
         if key not in library:
             raise ValueError('不存在此镜头 '+key)
+        if library[key].get('held_from'):
+            raise ValueError(f"镜头 {key} 是定格片尾，请在原素材中复核镜头 {library[key]['held_from']}")
         if manual is None:
             changed.pop(key,None)
             continue

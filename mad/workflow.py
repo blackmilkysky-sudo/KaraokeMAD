@@ -9,6 +9,9 @@ import re
 import shutil
 import subprocess
 import math
+from tempfile import TemporaryDirectory
+
+from atomic_files import publish_new_files
 
 WRITING_PROJECT = '正在写入工程及交换文件…'
 
@@ -241,6 +244,46 @@ def motion_fit(level, motion, section):
     return abs(min(motion, 6)-target) * (.26 if section else .12)
 
 
+def hold_silent_ending(cuts, sources, library, out, quiet, protected, cancelled=None):
+    """Bake one continuous last shot so all export targets hold the same frame."""
+    if quiet is None or not cuts:
+        return
+    stop = round(quiet * e.FPS)
+    index = bisect.bisect_left([c['start'] for c in cuts], stop) - 1
+    if index < 0 or index == len(cuts) - 1 or any(i >= index for i in protected):
+        return
+    last = cuts[index]
+    length = cuts[-1]['start'] + cuts[-1]['length'] - last['start']
+    moving = stop - last['start']
+    src = sources[last['source']]['path']
+    dst = out / 'ending.mp4'
+    # All prepared video uses the project frame rate. Seek just before
+    # the requested frame to avoid rounding a fractional timestamp up.
+    seek = max(0, last['frame'] - 0.1) / e.FPS
+    filters = (f'trim=end_frame={moving},setpts=PTS-STARTPTS,'
+               f'tpad=stop_mode=clone:stop={length-moving}')
+    shot = dict(start=0, end=length, motion=0)
+    with TemporaryDirectory(prefix='.ending-', dir=out) as pending:
+        stage = Path(pending)
+        preview = stage / 'ending_1.jpg'
+        data = stage / 'ending.json'
+        video = stage / dst.name
+        e._transcode(['-ss', f'{seek:.9f}', '-i', src, '-an', '-vf', filters,
+                      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '12',
+                      '-pix_fmt', 'yuv420p', video], cancelled)
+        e._transcode(['-i', video, '-vf', 'scale=128:72', '-frames:v', 1,
+                      preview], cancelled)
+        e.save(data, [shot])
+        e.check_cancel(cancelled)
+        publish_new_files(stage, out, (video.name, preview.name, data.name))
+    source = len(sources)
+    key = f'{source+1}-1'
+    sources.append(dict(path=dst.as_posix(), original=str(dst)))
+    library[key] = dict(shot, source=source, held_from=last['shot'])
+    cuts[index:] = [dict(last, source=source, shot=key, length=length, frame=0,
+                         effect='cut', note=f'静音片尾 · {quiet:.2f} 秒起定格')]
+
+
 def build(config, status=print, cancelled=None):
     e.check_cancel(cancelled)
     folder=Path(config['output']).resolve()
@@ -250,7 +293,7 @@ def build(config, status=print, cancelled=None):
     rows=assets.selected(config)
     assets.validate(dict(assets=rows))
     audio=e.prepare(config['audio'],media,True,cancelled)
-    seconds,beat,phase,flux=e.timing(audio)
+    seconds,beat,phase,flux,quiet=e.timing(audio, detect_tail=True)
     lines=[x for x in e.lyric_lines(config.get('lyrics')) if x[0]<seconds]
     marks=[[start,text] for start,text,_ in lines]
     adaptive = section_pacing(config)
@@ -466,9 +509,23 @@ def build(config, status=print, cancelled=None):
     if config.get("effects", True):
         plan_pushes(cuts, library, rows, flux, beat)
     e.check_cancel(cancelled)
-    status(WRITING_PROJECT)
     out=folder/datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     out.mkdir()
+    try:
+        if quiet is not None and not any(t >= quiet for _, _, times in lines for t in times):
+            status('正在检查静音片尾…')
+            protected = set(reserved)
+            protected.update(i for i, c in enumerate(cuts)
+                             if str(c['id']) in locks or str(c['id']) in options.get('cues', {}))
+            hold_silent_ending(cuts, sources, library, out, quiet, protected, cancelled)
+    except (OSError, ValueError) as exc:
+        try:
+            # Only remove our own empty output directory; shared proxies are reusable.
+            out.rmdir()
+        except OSError as cleanup:
+            exc.add_note(f'保留未能清理的初剪目录 {out.name}：{cleanup}')
+        raise
+    status(WRITING_PROJECT)
     e.save(out/'library.json',dict(sources=sources,shots=library))
     e.save(out/'job.json',dict(config,active_assets=rows,section_pacing=adaptive,motion_continuity=match_motion))
     plan=dict(audio=audio.as_posix(),duration=seconds,bpm=round(60/beat,2),sources=sources,marks=marks,cuts=cuts)

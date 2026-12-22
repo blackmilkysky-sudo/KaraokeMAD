@@ -26,6 +26,97 @@ def material_directory():
 
 
 class MaterialTests(unittest.TestCase):
+    def test_quiet_tail_only_after_last_sound_in_either_channel(self):
+        x = np.zeros((48001, 2), np.float32)
+        self.assertIsNone(engine.quiet_tail(x))
+        x[:12000] = (0.2, -0.2)
+        self.assertEqual(engine.quiet_tail(x), 1)
+        x[-1, 1] = 0.1
+        self.assertIsNone(engine.quiet_tail(x))
+        x[36000:] = 0
+        x[35999] = 0.1
+        self.assertIsNone(engine.quiet_tail(x))
+
+    def test_silent_ending_holds_without_shortening_or_overriding_outro(self):
+        from copy import deepcopy
+        import json
+        from director import DirectorTask
+        import quality
+        import shot_vision
+        with material_directory() as temp:
+            root = Path(temp)
+            audio, video = root/'song.wav', root/'video.mp4'
+            engine.media(['-f','lavfi','-i','sine=duration=4,apad=whole_dur=9',audio])
+            engine.media(['-f','lavfi','-i','testsrc2=s=320x180:r=24:d=10',video])
+            job = dict(audio=str(audio), output=str(root/'out'), assets=[assets.suggest(video)])
+            out = workflow.build(job, lambda _: None)
+            session = project_ir.TimelineSession.load(out/'mad_project.json')
+            last = session.video_clips[-1]
+            self.assertIn('定格', last['note'])
+            library = json.loads(engine.read(out/'library.json'))['shots']
+            task = DirectorTask(session, library)
+            self.assertTrue(task.clips[last['id']]['protected'])
+            self.assertNotIn(last['shot'], task.catalog)
+            # The derived proxy is not reusable even if project asset roles are absent.
+            legacy = deepcopy(session.project)
+            legacy['metadata'].pop('assets')
+            legacy_task = DirectorTask(project_ir.TimelineSession(legacy), library)
+            self.assertTrue(legacy_task.clips[last['id']]['protected'])
+            self.assertNotIn(last['shot'], legacy_task.catalog)
+            with self.assertRaisesRegex(ValueError, '定格片尾'):
+                quality.exclusion_plan(session.project, library, [last['shot']])
+            with self.assertRaisesRegex(ValueError, '定格片尾'):
+                shot_vision.merge_reviews({}, library, {last['shot']: {'skip': True}})
+            self.assertLess(last['start'], round(4 * engine.FPS))
+            self.assertEqual(last['start'] + last['length'], round(9 * engine.FPS))
+            target = out/'review.mp4'
+            render.render(session.project, target, rate=24)
+            def frame(t):
+                raw = engine.media(['-ss',str(t),'-i',target,'-vf','scale=160:90',
+                                    '-frames:v',1,'-pix_fmt','rgb24','-f','rawvideo','-'])
+                self.assertEqual(len(raw), 160*90*3)
+                return np.frombuffer(raw, np.uint8).astype(float)
+            self.assertLess(np.abs(frame(5) - frame(8.8)).mean(), 1)
+            self.assertGreater(np.abs(frame(3) - frame(5)).mean(), 2)
+            outro = root/'outro.jpg'
+            engine.media(['-i',video,'-frames:v',1,outro])
+            job['assets'].append(dict(assets.suggest(outro), role='outro'))
+            out = workflow.build(job, lambda _: None)
+            self.assertFalse((out/'ending.mp4').exists())
+            session = project_ir.TimelineSession.load(out/'mad_project.json')
+            self.assertEqual(session.video_clips[-1]['source'], 1)
+
+    def test_cancel_during_silent_ending_keeps_proxies_but_not_partial_project(self):
+        from unittest.mock import patch
+        with material_directory() as temp:
+            root = Path(temp)
+            audio, video = root/'song.wav', root/'video.mp4'
+            engine.media(['-f','lavfi','-i','sine=duration=4,apad=whole_dur=9',audio])
+            engine.media(['-f','lavfi','-i','testsrc2=s=320x180:r=24:d=10',video])
+            output = root/'out'
+            job = dict(audio=str(audio), output=str(output), assets=[assets.suggest(video)])
+            messages = []
+            original = engine._transcode
+
+            def interrupted(args, cancelled):
+                dst = Path(args[-1])
+                if dst.name == 'ending_1.jpg':
+                    # Simulate cancellation after writing partial preview, with the real
+                    # encoded ending video already present in the staging directory.
+                    self.assertTrue((dst.parent/'ending.mp4').stat().st_size > 0)
+                    dst.write_bytes(b'partial preview')
+                    raise InterruptedError('已停止初剪')
+                return original(args, cancelled)
+
+            with patch.object(engine, '_transcode', side_effect=interrupted):
+                with self.assertRaisesRegex(InterruptedError, '停止'):
+                    workflow.build(job, messages.append)
+            self.assertIn('正在检查静音片尾…', messages)
+            self.assertNotIn(workflow.WRITING_PROJECT, messages)
+            self.assertEqual({p.name for p in output.iterdir()}, {'media'})
+            self.assertTrue(engine.proxy_path(video, output/'media').is_file())
+            self.assertTrue((workflow.build(job, lambda _: None)/'mad_project.json').is_file())
+
     def test_portrait_keeps_top_and_bottom_and_rebuilds_empty_proxy(self):
         with material_directory() as temp:
             root = Path(temp)

@@ -40,7 +40,8 @@ def _eligible(project, library, fps):
              and abs((source.get("fps") or fps)-fps) <= .001 and Path(source["path"]).is_file()}
     for key, shot in library.items():
         info = shot.get("vision", {})
-        if (shot["source"] not in valid or key in excluded or (allowed and key not in allowed)
+        if (shot.get("held_from") or shot["source"] not in valid or key in excluded
+                or (allowed and key not in allowed)
                 or any(info.get(k) for k in ("skip", "blank", "text"))
                 or (strict and not info.get("target")) or not re.fullmatch(r"\d+-\d+", key)
                 or shot["start"] < 0 or shot["end"] <= shot["start"]):
@@ -67,7 +68,8 @@ class DirectorTask:
             protected = bool(track.get("locked") or track.get("muted") or c.get("locked")
                              or c.get("speed", 1) != 1 or str(index) in locks
                              or c["shot"] in locks.values() or "已锁定" in c.get("note", "")
-                             or "指定用途" in c.get("note", ""))
+                             or "指定用途" in c.get("note", "")
+                             or bool(self.library.get(c["shot"], {}).get("held_from")))
             rows = meta.get("assets", [])
             if rows and 0 <= c["source"] < len(rows):
                 protected |= rows[c["source"]]["role"] in ("intro", "outro", "at", "skip")

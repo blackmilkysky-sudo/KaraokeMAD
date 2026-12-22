@@ -165,8 +165,22 @@ def scan(video, cancelled=None):
     save(cache,shots)
     return shots
 
-def timing(audio):
-    x=np.frombuffer(media(['-i',audio,'-ac',1,'-ar',12000,'-f','f32le','-']),'<f4')
+def quiet_tail(stereo):
+    """First quiet 10 ms block of a sustained trailing silence at 12 kHz."""
+    # Measure both channels before downmixing so phase cancellation cannot
+    # silence a stereo outro. Include the partial final block.
+    blocks = np.pad(stereo, ((0, -len(stereo) % 120), (0, 0))).reshape(-1, 120, 2)
+    power = np.max(np.mean(blocks ** 2, axis=1), axis=1)
+    if not len(power) or power.max() < 1e-4:
+        return None
+    last = np.flatnonzero(power > 1e-6)[-1]
+    start = int(last + 1) / 100
+    return start if len(stereo) / 12000 - start >= 1.5 else None
+
+
+def timing(audio, *, detect_tail=False):
+    stereo=np.frombuffer(media(['-i',audio,'-ac',2,'-ar',12000,'-f','f32le','-']),'<f4').reshape(-1,2)
+    x=stereo.mean(axis=1)
     if len(x)<36000:
         raise ValueError('歌曲需要至少 3 秒')
     spectrum=np.abs(np.fft.rfft(x[:len(x)//120*120].reshape(-1,120)*np.hanning(120)))
@@ -174,7 +188,8 @@ def timing(audio):
     corr=correlate(flux-flux.mean(),flux-flux.mean(),method='fft')[len(flux)-1:]
     period=int(np.argmax(corr[32:91])+32)
     phase=np.argmax(np.bincount(np.arange(len(flux))%period,weights=flux))
-    return len(x)/12000,period/100,float(phase)/100,flux
+    result = len(x)/12000,period/100,float(phase)/100,flux
+    return (*result, quiet_tail(stereo)) if detect_tail else result
 
 def lyric_lines(path):
     """Keep each displayed character's onset so a cut can follow a word within a line."""
