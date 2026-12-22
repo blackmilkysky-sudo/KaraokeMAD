@@ -28,6 +28,39 @@ class TestBatchProjects(unittest.TestCase):
         self.source.mkdir()
         self.out = self.root / "新工程"
 
+    def test_dry_run_and_batch_generated_timing_review(self):
+        import auto_timing
+        fixtures = self.root / "review"
+        fixtures.mkdir()
+        paths = {}
+        for name in ("manual", "new"):
+            folder = fixtures / name
+            folder.mkdir()
+            axis = put(folder / "manual.lrc", "[00:01.00]あ[00:02.00]\n")
+            paths[name] = folder / PROJECT_FILENAME
+            data = {"schema": SCHEMA_VERSION, "song_title": name,
+                    "source_audio": str(put(folder / "example.wav", "fixture")),
+                    "lyrics_file": str(put(folder / "draft.txt", "あ")),
+                    "timed_lrc": str(axis) if name == "manual" else ""}
+            put(paths[name], json.dumps(data))
+        before = {p: p.read_bytes() for p in fixtures.rglob("*") if p.is_file()}
+        preview = batch.preview_batch_projects(fixtures, steps=("align", "export_srt"))
+        self.assertEqual({v["steps"]["export_srt"] for v in preview["items"]}, {"ready", "needs_review"})
+        self.assertEqual(before, {p: p.read_bytes() for p in fixtures.rglob("*") if p.is_file()})
+        with patch.object(auto_timing, "auto_align"), patch.object(auto_timing, "render_lrc_document", return_value="[00:01.00]あ[00:02.00]"):
+            report = batch.run_batch_projects(fixtures, steps=("align", "export_srt"))
+        blocked = next(x for x in report["items"] if x["title"] == "new")
+        self.assertIn("待人工确认", blocked["steps"]["export_srt"])
+        self.assertFalse((paths["new"].parent / "exports").exists())
+        self.assertTrue((paths["manual"].parent / "exports" / "manual.srt").is_file())
+        saved = get(paths["new"])
+        batch.approve_batch_timing(paths["new"])
+        report = batch.run_batch_projects(fixtures, steps=("export_srt",))
+        self.assertEqual(next(x for x in report["items"] if x["title"] == "new")["steps"]["export_srt"], "done")
+        put(Path(saved["timed_lrc"]), "[00:01.25]あ[00:02.00]\n")
+        report = batch.run_batch_projects(fixtures, steps=("export_srt",))
+        self.assertIn("待人工确认", next(x for x in report["items"] if x["title"] == "new")["steps"]["export_srt"])
+
     def song(self, name, audio="music.wav"):
         folder = self.source / name
         folder.mkdir()
