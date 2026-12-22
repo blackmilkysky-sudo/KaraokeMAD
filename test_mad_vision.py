@@ -335,6 +335,7 @@ class VisionTests(unittest.TestCase):
     def test_keep_scarce_motif_for_later_lyric(self):
         shots=[dict(start=100*i,end=100*i+80,motion=2) for i in range(4)]
         engine.save(self.src.with_suffix('.json'),shots)
+        engine.save(self.src.with_suffix('.black-v1.json'), [])
         Image.new('RGB',(512,88),'grey').save(self.src.with_name('source_1.jpg'))
         options={'shots':{'1-1':{'tags':['雨']},'1-2':{'tags':['雨','蝴蝶']}}}
         cfg=dict(videos=[str(self.src)],audio=str(self.src),output=str(self.root/'out'),vision=options)

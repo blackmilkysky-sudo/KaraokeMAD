@@ -210,6 +210,18 @@ class TestWorkflowFixes(unittest.TestCase):
             self.assertEqual(left.end, right.start)
             self.assertEqual(bool(right.boundary_hint), strength == .1)
 
+    def test_ctc_refines_both_separated_lead_names_only(self):
+        import numpy as np
+        samples = np.zeros(64000, dtype=np.float32)
+        samples[:32000] = .2
+        with patch.object(at.singing, 'decode', return_value=samples), \
+             patch.object(at.singing, 'recognise', return_value=[[(0., 'あ', .9)]]):
+            for name, expected in [('vocals.wav', 2.), ('Lead_Vocals.wav', 2.),
+                                   ('backing_vocals.wav', .24), ('mix.wav', .24)]:
+                with self.subTest(name=name):
+                    result = at.auto_align_ctc('あ', name)
+                    self.assertEqual(result.lines[0].end_sec, expected)
+
     def test_vocal_tail_release_and_overlap_limits(self):
         import numpy as np
         audio = np.zeros(64000, dtype=np.float32)
@@ -406,6 +418,17 @@ class TestWorkflowFixes(unittest.TestCase):
         for effect, frame, color in (("fade_in", 0, "black"), ("flash", 0, "white"), ("fade_out", 23, "black")):
             image = _preview_effects(pm, dict(length=24, effect=effect), frame, 24).toImage()
             self.assertEqual(image.pixelColor(40, 20), QtGui.QColor(color))
+
+    def test_japanese_drafts_group_latin_words_before_alignment(self):
+        for source, word in [('準備ＯＫ！', 'ＯＫ'), ('Ah 空高く', 'Ah'),
+                             ('君のGameへ', 'Game'), ('[00:12.00]あのDayから[00:15.00]', 'Day')]:
+            with self.subTest(source=source):
+                line = at.parse_lrc_document(source, lang='ja').lines[0]
+                self.assertIn((word, ''), [(t.text, t.kana) for t in line.tokens])
+                self.assertTrue(any(t.kana for t in line.tokens))
+                self.assertEqual(line.plain, source.replace('[00:12.00]', '').replace('[00:15.00]', ''))
+        line = at.parse_lrc_document('Ah 空高く', lang='ja').lines[0]
+        self.assertEqual(line.tokens[2].kana, 'そら')
 
     def test_mixed_japanese_latin_timed_word_roundtrip(self):
         src = "[01:09.96]準[01:10.42]備[01:10.60]ＯＫ！[01:10.68]\n[01:15.31]Ah [01:16.63]彼[01:17.24]方[01:17.63]\n"

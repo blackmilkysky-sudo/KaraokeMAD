@@ -306,6 +306,9 @@ def build(config, status=print, cancelled=None):
     sources=[]
     selected, rows, skipped = rows, [], []
     options=config.get('vision') or {}
+    locks=config.get('shots',{})
+    locked_keys=set(locks.values())
+    trimmed=0
     indexed = any(config.get(key) for key in ('shots', 'allow', 'exclude')) or options.get('shots')
     for pos,row in enumerate(selected, 1):
         name=row['path']
@@ -333,10 +336,22 @@ def build(config, status=print, cancelled=None):
             skip=config.get('skip',[0,0])
             if row['kind']=='video' and (shot['start'] < skip[0]*e.FPS or shot['end']>all_shots[-1]['end']-skip[1]*e.FPS):
                 continue
-            library[key]=dict(shot,source=index)
+            item = dict(shot, source=index)
+            if 'clean_span' in item:
+                trimmed += 1
+                if key not in locked_keys:
+                    span = item.pop('clean_span')
+                    if span is None:
+                        continue
+                    item['start'], item['end'] = span
+            library[key]=item
+    if trimmed:
+        status(f'检测到 {trimmed} 个含黑场的镜头，自动选段避开黑场，锁定镜头保留原范围')
     if not library:
         if skipped:
             raise ValueError(f'没有可用镜头，跳过 {len(skipped)} 份损坏素材，包括 {Path(skipped[0]["path"]).name}')
+        if trimmed:
+            raise ValueError('避开黑场后没有可用镜头，请增加视频或图片素材')
         raise ValueError('未找到至少 27 帧的可用镜头')
     reserved=assets.assignments(rows,points,e.FPS)
     if options.get('shots') and options.get('bound_sources') and options['bound_sources']!=[r['path'] for r in rows]:
@@ -358,6 +373,7 @@ def build(config, status=print, cancelled=None):
     # Spread a limited supply of character shots over the whole song.
     shortest=min(b-a for a,b in zip(points,points[1:]))
     eligible={k for k,s in library.items() if rows[s['source']]['role'] not in ('intro','outro','at')
+              and 'clean_span' not in s
               and not any(s.get('vision',{}).get(k) for k in ('skip','blank','text'))
               and s['end']-s['start']>=shortest}
     # Reserve only one slot per similar layout, preferring the most flexible length.
@@ -375,7 +391,6 @@ def build(config, status=print, cancelled=None):
     cuts=[]
     previous=-1
     starts=[t for t,_ in marks]
-    locks=config.get('shots',{})
     holds=reserve_motifs(timed, points, library, eligible, reserved, locks, options.get('strict'))
     mean_flux=max(float(flux.mean()),1e-6)
     for i,(a,b) in enumerate(zip(points,points[1:])):
@@ -435,7 +450,10 @@ def build(config, status=print, cancelled=None):
                 continue
             if assigned is None and rows[source]['role'] in ('intro','outro','at'):
                 continue
-            if candidate['end']-candidate['start']>=n:
+            span = (candidate['start'], candidate['end'])
+            if not lock:
+                span = candidate.get('clean_span', span)
+            if span and span[1]-span[0]>=n:
                 choices.append((rank,key))
         key=lock
         if key and not any(k==key for _,k in choices):
@@ -468,6 +486,9 @@ def build(config, status=print, cancelled=None):
                 choices=free or choices
             key=min(choices,key=score)[1]
         shot=library[key]
+        if not lock and 'clean_span' in shot:
+            left, right = shot['clean_span']
+            shot = dict(shot, start=left, end=right)
         if shot['end']-shot['start']<n:
             raise ValueError(f'镜头 {key} 无法容纳第 {i+1} 段')
         info=shot.get('vision',{})

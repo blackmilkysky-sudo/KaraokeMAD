@@ -107,12 +107,55 @@ def _encode_proxy(path, tmp, audio, cancelled):
                        'force_divisible_by=2:reset_sar=1,pad=1920:1080:(ow-iw)/2:(oh-ih)/2')
             _transcode(args+['-vf',filters,'-c:v','libx264','-preset','veryfast','-crf',17,'-pix_fmt','yuv420p',tmp], cancelled)
 
+def black_ranges(mask):
+    """Half-open runs of at least three near-black proxy frames."""
+    changes = np.flatnonzero(np.diff(np.asarray([False, *mask, False], dtype=np.int8)))
+    return [[int(a), int(b)] for a, b in changes.reshape(-1, 2) if b-a >= 3]
+
+
+def mark_black_ranges(shots, ranges):
+    """Keep numbering and lock bounds, but limit automatic picks to one clean span."""
+    if not ranges:
+        return shots
+    result = []
+    cursor = 0
+    for shot in shots:
+        start, end = shot['start'], shot['end']
+        while cursor < len(ranges) and ranges[cursor][1] <= start:
+            cursor += 1
+        if cursor == len(ranges) or ranges[cursor][0] >= end:
+            result.append(shot)
+            continue
+        spans = []
+        left = start
+        for i in range(cursor, len(ranges)):
+            a, b = ranges[i]
+            if a >= end:
+                break
+            # Match the four-frame cut margin used by the scene detector.
+            if left < a - 4:
+                spans.append((left, a - 4))
+            left = b + 4
+        if left < end:
+            spans.append((left, end))
+        clean = max(spans, key=lambda pair: pair[1]-pair[0], default=None)
+        result.append(dict(shot, clean_span=clean))
+    return result
+
+
 def scan(video, cancelled=None):
     check_cancel(cancelled)
     cache=video.with_suffix('.json')
-    if cache.exists():
-        return json.loads(read(cache))
-    if len(video.stem)==16 and video.with_suffix('.still').exists():
+    cached = json.loads(read(cache)) if cache.exists() else None
+    still = len(video.stem)==16 and video.with_suffix('.still').exists()
+    # Sidecar for existing proxies: old numbered shot sheets must stay intact.
+    black_cache = video.with_suffix('.black-v1.json')
+    if cached is not None:
+        if still or not cached:
+            return cached
+        if black_cache.exists():
+            return mark_black_ranges(cached, json.loads(read(black_cache)))
+    if still:
         thumb=media(['-i',video,'-vf','scale=128:72','-frames:v',1,'-f','rawvideo','-pix_fmt','rgb24','-'])
         board=Image.new('RGB',(128,88))
         board.paste(Image.frombytes('RGB',(128,72),thumb))
@@ -121,7 +164,7 @@ def scan(video, cancelled=None):
         save(cache,shots)
         return shots
     cmd=[FF,'-nostdin','-loglevel','error','-i',str(video),'-vf','scale=128:72:flags=fast_bilinear','-pix_fmt','rgb24','-f','rawvideo','-']
-    diff,light,thumbs=[],[],[]
+    diff,light,thumbs,black=[],[],[],[]
     prev=None
     with subprocess.Popen(cmd,stdout=subprocess.PIPE,creationflags=FLAGS) as proc:
         while True:
@@ -132,6 +175,10 @@ def scan(video, cancelled=None):
             if not chunk:
                 break
             frames=np.frombuffer(chunk,np.uint8).reshape(-1,72,128,3)
+            dark = np.all(frames[:, ::3, ::3] <= 24, axis=3)
+            black.extend(dark.mean(axis=(1, 2)) >= .98)
+            if cached is not None:
+                continue
             thumbs.extend(Image.fromarray(x) for x in frames[::8])
             small=frames[:,::3,::3].astype(np.int16)
             light.extend(small.mean((1,2,3)))
@@ -139,8 +186,13 @@ def scan(video, cancelled=None):
                 prev=small[:1]
             diff.extend(np.abs(np.diff(np.concatenate((prev,small)),axis=0)).mean((1,2,3)))
             prev=small[-1:]
-        if proc.wait() or not diff:
+        if proc.wait() or not black:
             raise InvalidMedia('视频解码失败 '+str(video))
+    check_cancel(cancelled)
+    ranges = black_ranges(black)
+    save(black_cache, ranges)
+    if cached is not None:
+        return mark_black_ranges(cached, ranges)
     d=np.array(diff)
     edges=[0,*np.where((d>14)&(d>np.roll(d,1)*1.6)&(d>np.roll(d,-1)*1.6))[0].tolist(),len(d)]
     shots=[]
@@ -163,7 +215,7 @@ def scan(video, cancelled=None):
             draw.text((x,y+72),f'#{page+i+1}   {mid/FPS:.1f}s')
         board.save(video.with_name(f'{video.stem}_{page//80+1}.jpg'),quality=90)
     save(cache,shots)
-    return shots
+    return mark_black_ranges(shots, ranges)
 
 def quiet_tail(stereo):
     """First quiet 10 ms block of a sustained trailing silence at 12 kHz."""

@@ -26,6 +26,50 @@ def material_directory():
 
 
 class MaterialTests(unittest.TestCase):
+    def test_black_ranges_keep_numbering_and_allow_brief_flashes(self):
+        mask = [True]*3 + [False]*30 + [True]*2 + [False]*3 + [True]*6
+        self.assertEqual(engine.black_ranges(mask), [[0, 3], [38, 44]])
+        shots = [dict(start=a, end=b) for a, b in ((0,40),(40,43),(50,90),(90,150))]
+        marked = engine.mark_black_ranges(shots, [[0,3],[38,44],[108,118]])
+        self.assertEqual(marked[0]['clean_span'], (7,34))
+        self.assertIsNone(marked[1]['clean_span'])
+        self.assertEqual(marked[2], shots[2])
+        self.assertEqual(marked[3]['clean_span'], (122,150))
+        self.assertTrue(all('clean_span' not in s for s in shots))
+
+    def test_fade_to_black_upgrades_old_cache_without_changing_locks(self):
+        from unittest.mock import patch
+        with material_directory() as temp:
+            root = Path(temp)
+            audio, video = root/'song.wav', root/'fade.mp4'
+            engine.media(['-f','lavfi','-i','sine=duration=4',audio])
+            engine.media(['-f','lavfi','-i','color=white:s=320x180:r=24:d=5',
+                          '-vf','fade=out:st=2.5:d=0.5',video])
+            job = dict(audio=str(audio), output=str(root/'out'), assets=[assets.suggest(video)])
+            media = root/'out'/'media'
+            media.mkdir(parents=True)
+            proxy = engine.prepare(video, media)
+            fresh = engine.scan(proxy)
+            self.assertTrue(any('clean_span' in s for s in fresh))
+            proxy.with_suffix('.black-v1.json').unlink()
+            sheet = proxy.with_suffix('.json')
+            engine.save(sheet, [dict(start=4, end=116, motion=1)])
+            old = sheet.read_bytes()
+            upgraded = engine.scan(proxy)
+            self.assertLess(upgraded[0]['clean_span'][1], 72)
+            with patch.object(engine.subprocess, 'Popen', side_effect=AssertionError):
+                self.assertEqual(engine.scan(proxy), upgraded)
+            with patch.object(engine, 'boundaries', return_value=[0,48,96]):
+                out = workflow.build(job, lambda _: None)
+                clips = project_ir.TimelineSession.load(out/'mad_project.json').video_clips
+                self.assertTrue(all(c['frame']+c['length'] <= 72 for c in clips))
+                job['shots'] = {'1':'1-1'}
+                out = workflow.build(job, lambda _: None)
+                locked = project_ir.TimelineSession.load(out/'mad_project.json').video_clips
+                self.assertEqual(locked[0]['frame'], 36)
+                self.assertLessEqual(locked[1]['frame'] + locked[1]['length'], 72)
+            self.assertEqual(sheet.read_bytes(), old)
+
     def test_quiet_tail_only_after_last_sound_in_either_channel(self):
         x = np.zeros((48001, 2), np.float32)
         self.assertIsNone(engine.quiet_tail(x))

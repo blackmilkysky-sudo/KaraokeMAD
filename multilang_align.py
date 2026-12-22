@@ -31,7 +31,7 @@ _KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 _HANGUL_RE = re.compile(r"[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F]")
 _HAN_RE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
-_EN_WORD_RE = re.compile(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*")
+_EN_WORD_RE = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ]+(?:['’\-][A-Za-zＡ-Ｚａ-ｚ]+)*")
 
 
 def _clean_body_for_lang(text: str) -> str:

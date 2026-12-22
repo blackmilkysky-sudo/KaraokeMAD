@@ -203,7 +203,7 @@ def parse_lrc_document(text: str, *, lang: str = "auto", en_unit: str = "word") 
         parts = list(TAG_RE.finditer(raw_line))
         if not parts:
             plain_str = lyrics.plain(raw_line).strip()
-            if line_lang in ("ko", "zh", "en"):
+            if line_lang in ("ko", "zh", "en") or re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", plain_str):
                 tok_pairs = mla.tokenize_plain_line(plain_str, line_lang, en_unit=en_unit)
                 cur_p = 0
                 for surf, rd in tok_pairs:
@@ -252,8 +252,8 @@ def parse_lrc_document(text: str, *, lang: str = "auto", en_unit: str = "word") 
                         else:
                             tokens.append(TimedToken(text=ch, start=None, end=None, kana=k, confidence=1.0, manual=True))
                         plain_cursor += 1
-                elif line_lang in ("en", "ko", "zh"):
-                    # Multi-word / line-timed segment in en/ko/zh
+                elif line_lang in ("en", "ko", "zh") or re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", seg_text):
+                    # Keep Latin words together in mixed lines, within each explicit tag.
                     tok_pairs = mla.tokenize_plain_line(seg_text, line_lang, en_unit=en_unit)
                     for ti_seg, (surf, rd) in enumerate(tok_pairs):
                         k = rd or (char_kana[plain_cursor] if (len(surf) == 1 and plain_cursor < len(char_kana)) else "")
@@ -658,7 +658,7 @@ def auto_align_ctc(
             first_ev = events[hit_indices[0]]
             last_ev = events[hit_indices[-1]]
             tok.start = round(float(first_ev[0]), 3)
-            # End estimated from next event or +0.18s
+            # End estimated from the next event or a 240 ms fallback.
             next_ev_idx = hit_indices[-1] + 1
             est_end = float(events[next_ev_idx][0]) if next_ev_idx < len(events) else (float(last_ev[0]) + 0.24)
             tok.end = round(min(dur_sec, max(tok.start + 0.08, min(est_end, float(last_ev[0]) + 0.45))), 3)
@@ -735,7 +735,8 @@ def auto_align_ctc(
                 cur_t.end = round(min(dur_sec, cur_t.start + 0.28), 3)
 
     check_cancel()
-    if Path(audio_path).stem.casefold() == "vocals":
+    # Ordinary separation and the backing-vocal workflow name the lead differently.
+    if Path(audio_path).stem.casefold() in {"vocals", "lead_vocals"}:
         _refine_vocal_tails(doc, samples)
     rep(100, "AI 逐字打轴初稿生成完成！")
     return doc
