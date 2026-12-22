@@ -62,3 +62,32 @@ class CollectionTest(unittest.TestCase):
 
         QtCore.QTimer.singleShot(0, select)
         self.assertEqual(tools._choose_nico_group(parent, 'Test', ['one', 'two']), ([1], False))
+
+
+    def test_selected_font_preflight_is_advisory_and_read_only(self):
+        cfg = NicoKaraConfig()
+        style = tr.export_collection(cfg, [0, 1])
+        style["styles"][1]["style"]["main_font"]["kana_font_name"] = "Missing Kana Family"
+        items = tr.validate_collection(style)
+        previous = cfg.to_dict()
+        calls = []
+
+        def inspect(selected):
+            text = tools._nico_group_preflight(cfg, items, selected, ["Meiryo UI"], False)
+            calls.append(text)
+            return text
+
+        def select():
+            dlg = self.app.activeModalWidget()
+            rows = dlg.findChild(W.QListWidget)
+            rows.item(1).setCheckState(QtCore.Qt.CheckState.Checked)
+            dlg.findChild(W.QDialogButtonBox).button(W.QDialogButtonBox.StandardButton.Ok).click()
+
+        QtCore.QTimer.singleShot(0, select)
+        parent = W.QWidget()
+        self.assertEqual(tools._choose_nico_group(parent, "Preflight", ["a", "b"], preflight=inspect),
+                         ([1], False))
+        self.assertNotIn("Missing Kana Family", calls[0])
+        self.assertIn("正文假名：Missing Kana Family", calls[-1])
+        self.assertIn("样式组不含标题字体", calls[-1])
+        self.assertEqual(cfg.to_dict(), previous)

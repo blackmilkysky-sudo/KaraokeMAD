@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import threading
 
-from PySide6 import QtCore, QtWidgets as W
+from PySide6 import QtCore, QtGui, QtWidgets as W
 from qt_ui.widgets import FrostedMenu, GlassCard, PillButton, ToggleSwitch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1011,7 +1011,7 @@ def _save_nico_style(studio, path):
     studio.status.setText('已保存当前 Nico 样式与排版间距，不含声部分配和文件路径。')
 
 
-def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None):
+def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None, preflight=None):
     dialog = W.QDialog(studio)
     dialog.setWindowTitle(title)
     box = W.QVBoxLayout(dialog)
@@ -1030,6 +1030,11 @@ def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None
         details.setReadOnly(True)
         details.setMaximumHeight(105)
         box.addWidget(details)
+    if preflight is not None:
+        report = W.QPlainTextEdit()
+        report.setObjectName("nicoGroupPreflight")
+        report.setReadOnly(True)
+        box.addWidget(report)
     buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
     box.addWidget(buttons)
     buttons.accepted.connect(dialog.accept)
@@ -1039,7 +1044,10 @@ def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None
         return [i for i in range(rows.count()) if rows.item(i).checkState() == QtCore.Qt.CheckState.Checked]
 
     def update():
-        buttons.button(W.QDialogButtonBox.StandardButton.Ok).setEnabled(0 < len(selection()) <= 64)
+        selected = selection()
+        buttons.button(W.QDialogButtonBox.StandardButton.Ok).setEnabled(0 < len(selected) <= 64)
+        if preflight is not None:
+            report.setPlainText(preflight(selected))
 
     rows.itemChanged.connect(update)
     update()
@@ -1049,14 +1057,51 @@ def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None
     return selection(), shared.isChecked()
 
 
+def _nico_group_preflight(config, items, selected, families, variant_ready):
+    """Preview against the active style without mutating the project."""
+    import nico_style_transfer as transfer
+
+    if not selected:
+        return "勾选样式后查看字体与差异。"
+    installed = {name.casefold() for name in families}
+    lines = []
+    for i in selected:
+        item = items[i]
+        style = item["style"]
+        changes = [d for d in transfer.preview_style(config, item) if d.startswith("style.")]
+        changes = [d for d in changes if not d.startswith("style.name")]
+        lines.append(f"「{style['name']}」：相对当前样式 {len(changes)} 项不同；仅作为新样式添加。")
+        for change in changes[:3]:
+            lines.append(change.split("（", 1)[-1][:160])
+        main = style["main_font"]
+        roles = [("正文", main["font_name"]),
+                 ("正文假名", main["kana_font_name"] or main["font_name"]),
+                 ("正文英数", main["latin_font_name"] or main["font_name"]),
+                 ("注音（使用时）", style["ruby_font"]["font_name"]),
+                 ("罗马音（使用时）", style["romaji_font"]["font_name"])]
+        missing = [f"{role}：{name}" for role, name in roles if name.casefold() not in installed]
+        if missing:
+            lines.append("本机 Qt 未找到字体，预览可能回退：" + "；".join(missing))
+        else:
+            lines.append("本机 Qt 可见上述字体；未检查字形覆盖或外部软件渲染。")
+    lines.append("随包变体假名补充字体：" + ("Qt 已识别（仅扩展假名）" if variant_ready else "未确认可用"))
+    lines.append("样式组不含标题字体；注音或罗马音是否显示由本曲设置决定。")
+    return "\n".join(lines)
+
+
 def _import_nico_group(studio, data):
     import nico_style_transfer as transfer
 
     items = transfer.validate_collection(data)
     cfg = studio.nico_config(persist=False)
     layout = [change for change in transfer.preview_style(cfg, items[0]) if change.startswith("layout.")]
+    import hentaigana_font
+    variant_ready = bool(hentaigana_font.qt_family())
+    families = QtGui.QFontDatabase.families()
     selected, shared = _choose_nico_group(studio, '导入 Nico 样式组',
-                                         [item['style']['name'] for item in items], layout_changes=layout)
+                                         [item['style']['name'] for item in items], layout_changes=layout,
+                                         preflight=lambda selected: _nico_group_preflight(
+                                             cfg, items, selected, families, variant_ready))
     if not selected:
         return
     updated = transfer.apply_collection(cfg, data, selected, include_layout=shared)
