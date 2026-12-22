@@ -61,6 +61,37 @@ class TestBatchProjects(unittest.TestCase):
         report = batch.run_batch_projects(fixtures, steps=("export_srt",))
         self.assertIn("待人工确认", next(x for x in report["items"] if x["title"] == "new")["steps"]["export_srt"])
 
+    def test_versioned_exports_preserve_existing_and_stale_review(self):
+        song = self.root / "real"
+        song.mkdir()
+        axis = put(song / "score.lrc", "[00:01.00]あ[00:02.00]\n")
+        mf = put(song / PROJECT_FILENAME, json.dumps({
+            "schema": SCHEMA_VERSION, "timed_lrc": str(axis),
+            "extras": {"batch_timing_review": {"approved_sha256": None}},
+        }))
+        out = song / "exports"
+        out.mkdir()
+        external = put(out / "score.srt", "keep this unrelated export")
+        snapshot = batch.timing_review_snapshot(mf)
+        batch.approve_batch_timing(mf, expected_sha256=snapshot["sha256"])
+        first = batch.run_batch_projects([mf], steps=["export_srt"])
+        artifact = Path(first["items"][0]["outputs"]["karaoke_srt"])
+        old = artifact.read_bytes()
+        self.assertNotEqual(external, artifact)
+        self.assertEqual(external.read_text(), "keep this unrelated export")
+        self.assertTrue(artifact.with_suffix(".srt.batch.json").is_file())
+        put(axis, "[00:01.40]い[00:02.00]\n")
+        with self.assertRaisesRegex(ValueError, "时间轴已变动"):
+            batch.approve_batch_timing(mf, expected_sha256=snapshot["sha256"])
+        blocked = batch.run_batch_projects([mf], steps=["export_srt"])
+        self.assertEqual(blocked["items"][0]["status"], "needs_review")
+        batch.approve_batch_timing(mf, expected_sha256=batch.timing_review_snapshot(mf)["sha256"])
+        second = batch.run_batch_projects([mf], steps=["export_srt"])
+        newer = Path(second["items"][0]["outputs"]["karaoke_srt"])
+        self.assertNotEqual(newer, artifact)
+        self.assertIn("い", newer.read_text(encoding="utf-8-sig"))
+        self.assertEqual(artifact.read_bytes(), old)
+
     def song(self, name, audio="music.wav"):
         folder = self.source / name
         folder.mkdir()

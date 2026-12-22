@@ -250,7 +250,7 @@ def _timing_pending(data: dict) -> bool:
     return not (_has_file(path) and draft.get("approved_sha256") == _timing_digest(Path(path)))
 
 
-def approve_batch_timing(project: Path) -> dict:
+def approve_batch_timing(project: Path, *, expected_sha256: str | None = None) -> dict:
     """Explicitly approve the exact current bytes of the batch-generated timing."""
     project = project.resolve(strict=True)
     original = project.read_bytes()
@@ -261,11 +261,70 @@ def approve_batch_timing(project: Path) -> dict:
     path = data.get("timed_lrc")
     if not isinstance(marker, dict) or not _has_file(path):
         raise ValueError("该工程没有可确认的批量打轴初稿")
-    marker["approved_sha256"] = _timing_digest(Path(path))
+    digest = _timing_digest(Path(path))
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("时间轴已变动，请重新复核保存的版本")
+    marker["approved_sha256"] = digest
     if project.read_bytes() != original:
         raise ValueError("工程已改动，请重试")
     write_json_atomic(project, data)
     return {"items": [{"project": str(project), "status": "approved"}], "counts": {"approved": 1}}
+
+
+def timing_review_snapshot(project: Path) -> dict:
+    data = json.loads(project.read_text(encoding="utf-8-sig"))
+    axis = Path(data.get("timed_lrc") or "")
+    if not axis.is_file():
+        raise ValueError("工程没有已保存的逐字轴")
+    raw = axis.read_bytes()
+    return {"path": str(axis.resolve()), "sha256": hashlib.sha256(raw).hexdigest(),
+            "text": raw.decode("utf-8-sig")}
+
+
+def _versioned_subtitle(step, lrc, out, style, roles, approved=None):
+    import karaoke
+    from dataclasses import asdict
+
+    raw = lrc.read_bytes()
+    if approved is not None and approved != hashlib.sha256(raw).hexdigest():
+        raise ValueError("逐字轴已变动，请重新复核")
+    style_data = asdict(style) if step == "export_ass" else {"reading": style.reading}
+    spec = {"schema": 1, "lrc_sha256": hashlib.sha256(raw).hexdigest(), "format": step[7:],
+            "style": style_data, "roles": roles if step == "export_ass" else None}
+    key = hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode("utf8")).hexdigest()
+    base = f"{lrc.stem}.{spec['format']}"
+    for attempt in range(100):
+        filename = base if attempt == 0 else f"{lrc.stem}-{key[:12]}{'' if attempt == 1 else '-' + str(attempt)}.{spec['format']}"
+        target = out / filename
+        metadata = out / (filename + ".batch.json")
+        if target.is_file() and metadata.is_file():
+            try:
+                existing = json.loads(metadata.read_text(encoding="utf-8"))
+                if existing == {**spec, "output_sha256": _timing_digest(target)}:
+                    return target, "reused", spec["lrc_sha256"]
+            except (OSError, ValueError):
+                pass
+        if target.exists() or metadata.exists():
+            continue
+        with TemporaryDirectory(dir=out) as pending:
+            stage = Path(pending)
+            input_path = stage / "source.lrc"
+            input_path.write_bytes(raw)
+            artifact = stage / filename
+            if step == "export_ass":
+                karaoke.write_ass(str(input_path), artifact, style, singer_roles=roles)
+            else:
+                writer = karaoke.write_srt if step == "export_srt" else karaoke.write_vtt
+                writer(str(input_path), artifact, reading=style.reading)
+            if _timing_digest(lrc) != spec["lrc_sha256"]:
+                raise ValueError("保存的逐字轴在生成期间变动，请复核后重试")
+            write_json_atomic(stage / metadata.name, {**spec, "output_sha256": _timing_digest(artifact)})
+            try:
+                publish_new_files(stage, out, [filename, metadata.name])
+            except FileExistsError:
+                continue
+        return target, "done", spec["lrc_sha256"]
+    raise FileExistsError("未找到可用的字幕版本文件名")
 
 
 def preview_batch_projects(projects_or_dir, *, steps) -> dict:
@@ -294,7 +353,11 @@ def preview_batch_projects(projects_or_dir, *, steps) -> dict:
                 else:
                     status[step] = ("needs_review" if pending or draft_planned else
                                     ("ready" if timed else "missing_timed_lyrics"))
-            items.append({"project": str(project), "status": "preview", "steps": status})
+            items.append({"project": str(project), "title": str(data.get("song_title") or project.parent.name),
+                          "status": "needs_review" if pending else "preview", "steps": status,
+                          "manifest_sha256": _timing_digest(project),
+                          "lrc_sha256": _timing_digest(Path(data["timed_lrc"])) if timed else "",
+                          "reason": "; ".join(f"{BATCH_STEP_LABELS[k]}：{v}" for k, v in status.items())})
         except (OSError, ValueError) as exc:
             items.append({"project": str(project), "status": "error", "reason": str(exc)})
     return {"items": items, "counts": dict(Counter(x["status"] for x in items))}
@@ -417,43 +480,20 @@ def _run_single_song_steps(
             style_obj = karaoke.Style(**{k: v for k, v in ass_style_raw.items() if hasattr(karaoke.Style, k)})
             roles = extras.get("singer_roles") if isinstance(extras.get("singer_roles"), dict) else None
 
-            if step == "export_ass":
-                target = exp_dir / f"{stem}.ass"
-                if not target.is_file():
-                    _rep("正在导出 ASS 字幕…")
-                    karaoke.write_ass(lrc, target, style_obj, singer_roles=roles)
-                    step_logs[step] = "done"
-                else:
-                    step_logs[step] = "reused"
-                exports["karaoke_ass"] = str(target.resolve())
-                outputs["karaoke_ass"] = exports["karaoke_ass"]
-            elif step == "export_srt":
-                target = exp_dir / f"{stem}.srt"
-                if not target.is_file():
-                    _rep("正在导出 SRT 字幕…")
-                    karaoke.write_srt(lrc, target, reading=style_obj.reading)
-                    step_logs[step] = "done"
-                else:
-                    step_logs[step] = "reused"
-                exports["karaoke_srt"] = str(target.resolve())
-                outputs["karaoke_srt"] = exports["karaoke_srt"]
-            elif step == "export_vtt":
-                target = exp_dir / f"{stem}.vtt"
-                if not target.is_file():
-                    _rep("正在导出 WebVTT 字幕…")
-                    karaoke.write_vtt(lrc, target, reading=style_obj.reading)
-                    step_logs[step] = "done"
-                else:
-                    step_logs[step] = "reused"
-                exports["karaoke_vtt"] = str(target.resolve())
-                outputs["karaoke_vtt"] = exports["karaoke_vtt"]
+            marker = extras.get("batch_timing_review") or {}
+            target, step_logs[step], provenance = _versioned_subtitle(
+                step, Path(lrc), exp_dir, style_obj, roles, marker.get("approved_sha256"))
+            slot = "karaoke_" + step[7:]
+            exports[slot] = outputs[slot] = str(target.resolve())
             dirty = True
             _save_manifest()
 
     _save_manifest()
     any_work = any(v == "done" for v in step_logs.values())
     all_skipped = all(v.startswith("skipped:") for v in step_logs.values())
-    status = "skipped" if all_skipped else "done"
+    needs_review = any("待人工确认" in v for v in step_logs.values())
+    status = ("needs_review" if needs_review else "skipped" if all_skipped else
+              "partial" if any(v.startswith("skipped:") for v in step_logs.values()) else "done")
     reason = "; ".join(f"{BATCH_STEP_LABELS.get(k, k)}={v}" for k, v in step_logs.items())
     return {
         "title": title,
@@ -542,7 +582,8 @@ def run_batch_projects(
             prev_outs = prev_rec.get("outputs") or {}
             outputs_ok = all(Path(p).is_file() for p in prev_outs.values() if p)
             pending_exports = any(s.startswith("export_") for s in norm_steps) and _timing_pending(project_data)
-            if set(norm_steps).issubset(prev_steps) and outputs_ok and not pending_exports:
+            if (set(norm_steps).issubset(prev_steps) and outputs_ok and not pending_exports
+                    and not any(s.startswith("export_") for s in norm_steps)):
                 entry = {
                     "title": title_hint,
                     "project": key,
@@ -570,8 +611,11 @@ def run_batch_projects(
                 cancel_fn=_is_cancelled,
                 progress=progress,
             )
+            if skip_completed and entry["status"] == "done" and all(v == "reused" for v in entry["steps"].values()):
+                entry["status"] = "skipped"
+                entry["reason"] = "所选步骤已完成，已核对当前输入与产物"
             results.append(entry)
-            if entry["status"] == "done":
+            if entry["status"] in ("done", "partial", "needs_review"):
                 done_set = set((prev_rec or {}).get("steps_done") or [])
                 done_set.update(k for k, v in entry["steps"].items() if v in ("done", "reused"))
                 merged_outs = dict((prev_rec or {}).get("outputs") or {})

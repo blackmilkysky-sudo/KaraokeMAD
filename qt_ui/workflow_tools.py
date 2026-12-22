@@ -500,6 +500,8 @@ class BatchProjects(W.QDialog):
         super().__init__(page)
         self.setWindowTitle('批量建歌与队列执行')
         self.resize(690, 560)
+        self.page = page
+        self._queue_preview = None
         self.base = page.ctx.project_dir or Path.home()
         self.plan = None
         self._running = False
@@ -569,10 +571,22 @@ class BatchProjects(W.QDialog):
         self.btn_cancel_queue.clicked.connect(self.cancel_batch_run)
         ctrl_row.addWidget(self.sw_skip_done)
         ctrl_row.addStretch(1)
+        preview_queue = PillButton('只读预览任务', variant='soft')
+        preview_queue.clicked.connect(self.preview_queue)
+        review_queue = PillButton('到第④步复核', variant='soft')
+        review_queue.clicked.connect(self.open_timing_review)
+        approve_queue = PillButton('确认所选已保存轴', variant='soft')
+        approve_queue.clicked.connect(self.confirm_timing_review)
+        ctrl_row.addWidget(preview_queue)
         ctrl_row.addWidget(self.btn_run_queue)
         ctrl_row.addWidget(self.btn_pause_queue)
         ctrl_row.addWidget(self.btn_cancel_queue)
         q_card.body.addLayout(ctrl_row)
+        review_row = W.QHBoxLayout()
+        review_row.addWidget(review_queue)
+        review_row.addWidget(approve_queue)
+        review_row.addStretch(1)
+        q_card.body.addLayout(review_row)
 
         self.run_status = W.QLabel('创建工程后（或直接选择已有批量工程目录），可在此批量执行。')
         self.run_status.setProperty('role', 'subtitle')
@@ -595,6 +609,86 @@ class BatchProjects(W.QDialog):
     def _selected_steps(self) -> list[str]:
         return [k for k, sw in self.step_switches.items() if sw.isChecked()]
 
+    def preview_queue(self):
+        if self._running:
+            return
+        from batch_projects import preview_batch_projects
+        target_dir = self.fields['output'].text().strip()
+        steps = self._selected_steps()
+        self._queue_preview = None
+        if not target_dir or not Path(target_dir).is_dir() or not steps:
+            self.run_status.setText('请选择批量工程目录并勾选步骤。')
+            return
+        try:
+            preview = preview_batch_projects(target_dir, steps=steps)
+        except (OSError, ValueError) as exc:
+            self.run_status.setText(str(exc))
+            return
+        self._queue_preview = (target_dir, steps, preview)
+        self.run_tree.clear()
+        for item in preview['items']:
+            self._append_run_row(item)
+        self.run_status.setText('只读预览：未写入文件。核对各歌状态后再执行。')
+
+    def _selected_project(self):
+        row = self.run_tree.currentItem()
+        value = row.data(0, QtCore.Qt.ItemDataRole.UserRole) if row else None
+        return Path(value) if value else None
+
+    def open_timing_review(self):
+        project = self._selected_project()
+        if self._running or project is None:
+            return
+        try:
+            from qt_ui.shell import UtatsumugiWindow
+            session = UtatsumugiWindow(initial_step='timing')
+            session.ctx.open_project(project)
+            session.go_to('timing')
+            session.show()
+            owner = self.page.window()
+            windows = getattr(owner, '_batch_timing_windows', None)
+            if windows is None:
+                windows = owner._batch_timing_windows = []
+            windows.append(session)
+            session.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            session.destroyed.connect(lambda *_: windows.remove(session) if session in windows else None)
+            self.accept()
+        except Exception as exc:
+            self.run_status.setText(f'无法打开逐字打轴：{exc}')
+
+    def confirm_timing_review(self):
+        project = self._selected_project()
+        if self._running or project is None:
+            return
+        from batch_projects import approve_batch_timing, timing_review_snapshot
+        try:
+            snapshot = timing_review_snapshot(project)
+            dialog = W.QDialog(self)
+            dialog.setWindowTitle('只确认这一首的已保存时间轴')
+            dialog.resize(680, 500)
+            layout = W.QVBoxLayout(dialog)
+            heading = W.QLabel('请先在第④步听检并保存。下方是即将确认的文件原文。')
+            heading.setWordWrap(True)
+            layout.addWidget(heading)
+            location = W.QLabel(snapshot['path'])
+            location.setWordWrap(True)
+            layout.addWidget(location)
+            transcript = W.QPlainTextEdit()
+            transcript.setReadOnly(True)
+            transcript.setPlainText(snapshot['text'])
+            layout.addWidget(transcript)
+            buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+            buttons.button(W.QDialogButtonBox.StandardButton.Ok).setText('我已复核，确认本首')
+            buttons.button(W.QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            if dialog.exec() == W.QDialog.DialogCode.Accepted:
+                approve_batch_timing(project, expected_sha256=snapshot['sha256'])
+                self.preview_queue()
+        except (OSError, ValueError) as exc:
+            self.run_status.setText(str(exc))
+
     def start_batch_run(self):
         if self._running:
             return
@@ -606,7 +700,20 @@ class BatchProjects(W.QDialog):
         if not steps:
             self.run_status.setText('请至少勾选一个执行步骤。')
             return
-        from batch_projects import run_batch_projects
+        from batch_projects import preview_batch_projects, run_batch_projects
+        if self._queue_preview is None:
+            self.run_status.setText('请先点击「只读预览任务」。')
+            return
+        try:
+            fresh = preview_batch_projects(target_dir, steps=steps)
+        except (OSError, ValueError) as exc:
+            self.run_status.setText(str(exc))
+            return
+        if self._queue_preview != (target_dir, steps, fresh):
+            self._queue_preview = None
+            self.run_status.setText('队列已变动，请重新预览任务。')
+            return
+        self._queue_preview = None
 
         self._pause_ev = threading.Event()
         self._cancel_ev = threading.Event()
@@ -663,14 +770,14 @@ class BatchProjects(W.QDialog):
     def _append_run_row(self, item):
         if not isinstance(item, dict):
             return
-        labels = {'done': '✓ 完成', 'skipped': '○ 跳过', 'error': '✕ 失败', 'cancelled': '⚠ 已取消'}
-        self.run_tree.addTopLevelItem(
-            W.QTreeWidgetItem([
-                str(item.get('title', '')),
-                labels.get(item.get('status', ''), str(item.get('status', ''))),
-                str(item.get('reason', '')),
-            ])
-        )
+        labels = {'done': '✓ 完成', 'skipped': '○ 跳过', 'error': '✕ 失败',
+                  'cancelled': '⚠ 已取消', 'needs_review': '待复核', 'partial': '部分完成',
+                  'preview': '只读预览'}
+        row = W.QTreeWidgetItem([str(item.get('title', '')),
+                                 labels.get(item.get('status', ''), str(item.get('status', ''))),
+                                 str(item.get('reason', ''))])
+        row.setData(0, QtCore.Qt.ItemDataRole.UserRole, str(item.get('project', '')))
+        self.run_tree.addTopLevelItem(row)
 
     def _on_batch_run_finished(self, res, err):
         self._running = False
@@ -683,7 +790,7 @@ class BatchProjects(W.QDialog):
         counts = res.get('counts') or {}
         summary = (
             f"批量队列已{'取消' if res.get('cancelled') else '完成'}："
-            f"完成 {counts.get('done', 0)} · 跳过 {counts.get('skipped', 0)} · 失败 {counts.get('error', 0)}"
+            f"完成 {counts.get('done', 0)} · 待复核 {counts.get('needs_review', 0)} · 部分完成 {counts.get('partial', 0)} · 跳过 {counts.get('skipped', 0)} · 失败 {counts.get('error', 0)}"
         )
         self.run_status.setText(summary)
 
