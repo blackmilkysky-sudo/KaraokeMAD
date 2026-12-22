@@ -42,13 +42,14 @@ class Line:
 
 def parse_lrc(text):
     script = main_kana.mode_of(text)
+    choices = main_kana.document_choices(text)
     pending, notes = [], []
     offset = re.search(r'(?im)^\s*\[offset:\s*([+-]?\d+)\s*\]', text)
     shift = round(int(offset[1]) / 10) if offset else 0
     for number, raw in enumerate(text.splitlines(), 1):
         if script:
             # Measure/wipe exactly what gets drawn; do not retime the syllables.
-            raw = main_kana.project(raw, script).raw
+            raw = main_kana.project_row(raw, script, choices.get(number - 1)).raw
         raw = lyrics.WORD_TAG.sub('', raw.strip())
         if not raw or raw.startswith('@') or lyrics.META.fullmatch(raw):
             continue

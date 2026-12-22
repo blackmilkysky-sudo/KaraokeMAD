@@ -1651,6 +1651,7 @@ class LyricsPage(BasePage):
             action.setCheckable(True)
             action.triggered.connect(lambda checked=False, key=mode: self._choose_script(key))
             self.letter_actions[mode] = action
+        self.occurrence_action = menu.addAction("逐字选择变体假名…", self._choose_occurrence)
         self.script_export = menu.addAction("导出改写后主歌词…", self._export_main_script)
         self.script_export.setToolTip("另存已替换字形的正文和原时间轴，不带注音，不改变当前编辑稿。")
 
@@ -1686,10 +1687,54 @@ class LyricsPage(BasePage):
             action.setChecked(key == selected)
         letters = japanese and active in main_kana.HENTAI_A
         self.letters_menu.menuAction().setVisible(letters)
+        self.occurrence_action.setVisible(letters)
         for key, action in self.letter_actions.items():
             action.setVisible(letters)
             action.setChecked(key == active)
         self.script_export.setVisible(japanese and bool(active))
+
+    def _choose_occurrence(self) -> None:
+        text = self.edit.toPlainText()
+        mode = main_kana.mode_of(text)
+        if self.current_lang() != "ja" or mode not in main_kana.HENTAI_A:
+            return
+        rows = text.splitlines()
+        eligible = [(i, line) for i, line in enumerate(rows)
+                    if main_kana.project(line, mode).count]
+        if not eligible:
+            return
+        labels = [f"{i + 1} · {lyrics_mod.plain(line)[:58]}" for i, line in eligible]
+        line_label, ok = QtWidgets.QInputDialog.getItem(self, "逐字选形", "歌词行", labels, 0, False)
+        if not ok:
+            return
+        row, raw = eligible[labels.index(line_label)]
+        plain = lyrics_mod.plain(raw)
+        offsets = [(i, opts) for i in range(len(plain)) if
+                   (opts := main_kana.variant_options(raw, mode, i))]
+        if not offsets:
+            return
+        chosen = main_kana.document_choices(text).get(row, {})
+        labels = [f"{i + 1} · {plain[i]} ({plain[max(0, i-4):i+5]})" for i, _ in offsets]
+        word, ok = QtWidgets.QInputDialog.getItem(self, "逐字选形", "字位（从 1 开始）", labels, 0, False)
+        if not ok:
+            return
+        off, glyphs = offsets[labels.index(word)]
+        from kana_variants import glyph_label
+        dialog = QtWidgets.QInputDialog(self)
+        dialog.setWindowTitle("选择变体假名字形")
+        dialog.setLabelText(f"第 {row + 1} 行，第 {off + 1} 字 · {plain[off]}")
+        options = ["恢复默认"] + [f"{g}   {glyph_label(g) or ('U+' + format(ord(g), 'X'))}" for g in glyphs]
+        dialog.setComboBoxItems(options)
+        current = chosen.get(off, ("", ""))[1]
+        dialog.setTextValue(options[1 + glyphs.index(current)] if current in glyphs else options[0])
+        for combo in dialog.findChildren(QtWidgets.QComboBox):
+            combo.setFont(hentaigana_font.qt_fallback(combo.font()))
+        if not dialog.exec():
+            return
+        selection = options.index(dialog.textValue())
+        updated = main_kana.choose_variant(text, row, off, glyphs[selection-1] if selection else "")
+        self._replace_editor_text_undoable(updated, silent_signal=True)
+        self._recheck_layout()
 
     def _choose_script(self, mode: str) -> None:
         if self.current_lang() == "ja" and main_kana.mode_of(self.edit.toPlainText()) != mode:
@@ -2019,9 +2064,10 @@ class LyricsPage(BasePage):
         self.table.clear()
         excess = 0
         count = 0
+        choices = main_kana.document_choices(text)
         for idx, line in enumerate(text.splitlines(), 1):
             original = lyrics_mod.plain(line)
-            projection = main_kana.project(line, script) if script else None
+            projection = main_kana.project_row(line, script, choices.get(idx - 1)) if script else None
             s = projection.main if projection else original
             if not s.strip() or line.startswith("@") or lyrics_mod.META.fullmatch(s):
                 continue

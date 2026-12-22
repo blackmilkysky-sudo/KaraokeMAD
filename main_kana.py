@@ -147,11 +147,100 @@ def project(raw: str, mode: str) -> Projection:
     return Projection(raw, main, tuple(edges), count, fallback)
 
 
+
+VARIANT_PREFIX = "@KMKanaVariants="
+
+
+def _variant_fingerprint(rows):
+    import hashlib, json
+    body = [lyrics.plain(r) for r in rows if r.strip() and not r.lstrip().startswith("@")
+            and not lyrics.META.fullmatch(r.strip())]
+    return hashlib.sha256(json.dumps(body, ensure_ascii=False).encode("utf8")).hexdigest()
+
+
+def _variant_rows(rows):
+    return [i for i, r in enumerate(rows) if r.strip() and not r.lstrip().startswith("@")
+            and not lyrics.META.fullmatch(r.strip())]
+
+
+def document_choices(text):
+    """Choices apply only to the exact plain lyric sequence, never a different draft."""
+    import json
+    rows = text.splitlines()
+    indices = _variant_rows(rows)
+    for row in rows:
+        if not row.startswith(VARIANT_PREFIX) or len(row) > 262144:
+            continue
+        try:
+            digest, choices = json.loads(row[len(VARIANT_PREFIX):])
+            if digest != _variant_fingerprint(rows) or not isinstance(choices, list):
+                continue
+            result = {}
+            for item in choices:
+                if not isinstance(item, list) or len(item) != 4:
+                    continue
+                index, offset, kana, glyph = item
+                if type(index) is int and 0 <= index < len(indices) and type(offset) is int:
+                    result.setdefault(indices[index], {})[offset] = (kana, glyph)
+            return result
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return {}
+
+
+def choose_variant(text, row, offset, glyph):
+    import json
+    from kana_variants import candidates
+    rows = text.splitlines()
+    indices = _variant_rows(rows)
+    if row not in indices:
+        raise ValueError("不是可编辑歌词行")
+    plain = lyrics.plain(rows[row])
+    if not 0 <= offset < len(plain) or (glyph and glyph not in candidates(plain[offset])):
+        raise ValueError("字形候选不匹配")
+    previous = document_choices(text)
+    choices = previous.setdefault(row, {})
+    if glyph:
+        if not variant_options(rows[row], mode_of(text), offset):
+            raise ValueError("当前音节未转换")
+        choices[offset] = (plain[offset], glyph)
+    else:
+        choices.pop(offset, None)
+    items = [(i, offset, *spec) for i, n in enumerate(indices)
+             for offset, spec in sorted(previous.get(n, {}).items())]
+    body = "\n".join(r for r in rows if not r.startswith(VARIANT_PREFIX)).rstrip("\n")
+    if not items:
+        return body + "\n"
+    return body + "\n" + VARIANT_PREFIX + json.dumps(
+        [_variant_fingerprint(rows), items], ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def project_row(raw, mode, choices=None):
+    if choices and mode in HENTAI_A:
+        from kana_variants import project_variants
+        return project_variants(raw, mode, choices)
+    return project(raw, mode)
+
+
+def variant_options(raw, mode, offset):
+    from kana_variants import candidates, project_variants
+    if mode not in HENTAI_A:
+        return ()
+    plain = lyrics.plain(raw)
+    glyphs = candidates(plain[offset]) if 0 <= offset < len(plain) else ()
+    if not glyphs:
+        return ()
+    base = project(raw, mode)
+    test = next((g for g in glyphs if g != base.span(offset, offset + 1)), None)
+    return glyphs if test and project_variants(raw, mode, {offset: (plain[offset], test)}) != base else ()
+
+
 def export_main(text: str) -> str:
     """Flatten a copy for external players; no proprietary or stale reading rules."""
     mode = mode_of(text)
-    return "\n".join(project(line, mode).raw for line in text.split("\n")
-                     if not (line.lstrip().startswith((PREFIX, "@KMReading="))
+    choices = document_choices(text)
+    return "\n".join(project_row(line, mode, choices.get(i)).raw for i, line in enumerate(text.split("\n"))
+                     if not (line.lstrip().startswith((PREFIX, VARIANT_PREFIX, "@KMReading="))
                              or lyrics.RUBY.match(line.lstrip())))
 
 
@@ -163,10 +252,11 @@ def nico_tags(text: str, notes: list[str]) -> str:
     """
     mode = mode_of(text)
     rows = text.splitlines()
-    tags = [r for r in rows if r.startswith("@") and not r.startswith(("@KMReading=", PREFIX))]
+    tags = [r for r in rows if r.startswith("@") and not r.startswith(("@KMReading=", PREFIX, VARIANT_PREFIX))]
     if not mode or not any(lyrics.RUBY.match(r) for r in tags):
         return "\n".join(tags)
-    lines = [(lyrics.plain(row), project(row, mode)) for row in rows
+    choices = document_choices(text)
+    lines = [(lyrics.plain(row), project_row(row, mode, choices.get(i))) for i, row in enumerate(rows)
              if not row.lstrip().startswith("@") and not lyrics.META.fullmatch(row)]
 
     @lru_cache(maxsize=None)

@@ -277,6 +277,7 @@ def build_dual_ruby(text: str, show_kana_on_kana: bool = False, *, lang: str = "
 
     raw_rows = text.splitlines()
     script = main_kana.mode_of(text)
+    choices = main_kana.document_choices(text)
     result: list[DualLine] = []
 
     for row_idx, raw_line in enumerate(raw_rows, 1):
@@ -417,7 +418,7 @@ def build_dual_ruby(text: str, show_kana_on_kana: bool = False, *, lang: str = "
                 spans.append(DualSpan(tail_space, '', '', False, offset=cursor + lead + len(chunk_body)))
             cursor = next_ov
 
-        projection = main_kana.project(raw_line, script) if script else None
+        projection = main_kana.project_row(raw_line, script, choices.get(row_idx - 1)) if script else None
         if projection and projection.count:
             for span in spans:
                 end = span.offset + len(span.surface)
