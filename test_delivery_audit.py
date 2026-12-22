@@ -110,11 +110,51 @@ class DeliveryAuditTests(unittest.TestCase):
         clipped = np.clip(samples, -0.98, 0.98)
         pcm = np.round(clipped * 32767.0).astype('<i2')
         with wave.open(str(path), 'wb') as wf:
-            wf.setnchannels(1)
+            wf.setnchannels(pcm.shape[1] if pcm.ndim == 2 else 1)
             wf.setsampwidth(2)
             wf.setframerate(sr)
             wf.writeframes(pcm.tobytes())
         return path
+
+    def test_stereo_damage_can_hide_behind_a_matching_mono_mix(self):
+        rng = np.random.default_rng(182)
+        center, side = rng.normal(0, 0.1, (2, 12 * 16000))
+        stereo = np.column_stack((center + side, center - side))
+        master = self._write_pcm_wav('stereo.wav', stereo)
+        mono = self._write_pcm_wav('center.wav', center)
+        self.ffmpeg('-f', 'lavfi', '-i', 'color=s=160x90:r=24:d=12',
+                    '-c:v', 'libx264', '-preset', 'ultrafast', 'v.mp4')
+
+        def mux(name, audio):
+            out = self.root / (name + '.mkv')
+            self.ffmpeg('-i', 'v.mp4', '-i', audio.name, '-c', 'copy', out.name)
+            return out
+
+        normal = mux('stereo', master)
+        self.assertEqual(audit.inspect_versions({'on': normal}, {'on': master})['status'], 'pass')
+        for code, data in [('stereo_channels_reversed', stereo[:, ::-1]),
+                           ('stereo_collapsed', np.column_stack((center, center))),
+                           ('audio_channel_missing', np.column_stack((2 * center, center * 0)))]:
+            with self.subTest(code=code):
+                damaged = mux(code, self._write_pcm_wav(code + '.wav', data))
+                result = audit.inspect_versions({'on': damaged}, {'on': master})
+                self.assertEqual(result['versions']['on']['drift']['status'], 'pass')
+                self.assertEqual(result['status'], 'review', result['findings'])
+                self.assertIn(code, [f['code'] for f in result['findings']])
+
+        # Mono duplication is normal when the input itself is mono.
+        dual = mux('dual', self._write_pcm_wav('dual.wav', np.column_stack((center, center))))
+        self.assertEqual(audit.inspect_versions({'on': dual}, {'on': mono})['status'], 'pass')
+
+        # The same downmix does not make two stereo masters interchangeable.
+        masters = {'on': master, 'off': self.root / 'stereo_channels_reversed.wav'}
+        reused = mux('reused', master)
+        report = audit.inspect_versions({'on': normal, 'off': reused}, masters)
+        self.assertEqual(report['status'], 'fail')
+        self.assertIn('duplicate_output_audio', [f['code'] for f in report['findings']])
+        distinct = audit.inspect_versions(
+            {'on': normal, 'off': self.root / 'stereo_channels_reversed.mkv'}, masters)
+        self.assertNotIn('duplicate_output_audio', [f['code'] for f in distinct['findings']])
 
     def test_audible_tail_missing_even_if_audio_and_video_end_together(self):
         sr = 16000

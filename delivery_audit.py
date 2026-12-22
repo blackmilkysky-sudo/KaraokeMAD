@@ -47,7 +47,7 @@ VERSIONS: dict[str, str] = dict(delivery.VERSIONS)
 _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _AUDIT_NOTE = (
-    "本报告仅执行只读流解析、全帧解码校验、压缩视频流哈希、多窗口波形比对与片尾声音检查，"
+    "本报告仅执行只读流解析、全帧解码校验、压缩视频流哈希、多窗口波形比对、声道与片尾声音检查，"
     "不代表已完成人工实听或画面观感验收。"
 )
 
@@ -783,14 +783,14 @@ def _inspect_media_streams(
     }
 
 
-def _decode_mono_audio(
+def _decode_stereo_audio(
     ffmpeg_exe: str,
     path: Path,
     sample_rate: int,
     *,
     cancelled: Callable[[], bool],
 ) -> tuple[Any, str]:
-    """Decode audio track to mono float32 numpy array + PCM SHA-256, cancellable."""
+    """Keep both channels for identity checks before downmixing for drift."""
     if _np is None:
         raise ImportError("缺少 numpy，无法解码音频数组")
     rc, raw_bytes, err_lines = _run_ffmpeg_bytes(
@@ -799,7 +799,7 @@ def _decode_mono_audio(
             "-v", "error",
             "-i", str(path),
             "-map", "0:a:0",
-            "-ac", "1",
+            "-ac", "2",
             "-ar", str(int(sample_rate)),
             "-f", "f32le",
             "-",
@@ -809,13 +809,48 @@ def _decode_mono_audio(
     if rc != 0:
         detail = "\n".join(err_lines[-4:]).strip()
         raise RuntimeError(f"音频解码失败（{path.name}）：{detail[-240:] or 'FFmpeg 返回非零状态'}")
-    # Truncate any trailing partial float32 sample bytes safely.
-    aligned_len = (len(raw_bytes) // 4) * 4
-    usable = raw_bytes[:aligned_len]
-    pcm_hash = hashlib.sha256(usable).hexdigest()
-    if not usable:
-        return _np.zeros(0, dtype=_np.float32), pcm_hash
-    return _np.frombuffer(usable, dtype="<f4").copy(), pcm_hash
+    if len(raw_bytes) % 8:
+        raise RuntimeError(f"立体声音频解码数据不完整（{path.name}）")
+    return _np.frombuffer(raw_bytes, dtype="<f4").reshape(-1, 2), hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _channel_issue(master: Any, output: Any) -> tuple[str, str] | None:
+    """Flag strong channel discrepancies for listening, independently of sync."""
+    n = min(len(master), len(output))
+    if not n:
+        return None
+    a, b = master[:n], output[:n]
+
+    def power(x):
+        return float(_np.dot(x, x)) / n
+
+    left, right = power(a[:, 0]), power(a[:, 1])
+    out_left, out_right = power(b[:, 0]), power(b[:, 1])
+    if min(left + right, out_left + out_right) < 1e-8:
+        return None  # Whole-track silence is handled by the drift check.
+    for name, ref, actual in (("左", left, out_left), ("右", right, out_right)):
+        # A channel carrying at least 1% of the original power has effectively vanished.
+        if ref >= 0.01 * (left + right) and actual < 1e-6 * (out_left + out_right):
+            return "audio_channel_missing", f"成片的{name}声道接近静音，请与母带对照复听。"
+
+    side = a[:, 0] - a[:, 1]
+    side_power = power(side)
+    if side_power < 0.01 * (left + right):
+        return None  # Mono and very narrow masters have no reliable stereo reference.
+    out_side = b[:, 0] - b[:, 1]
+    out_side_power = power(out_side)
+    if out_side_power < 1e-5 * (out_left + out_right):
+        return "stereo_collapsed", "母带左右声道有明显差异，成片两侧几乎相同，请检查是否误转为单声道。"
+
+    # Channel exchange keeps L+R intact and reverses L-R. Do not infer a
+    # swap from polarity alone or when there is no common in-phase signal.
+    if float(_np.dot(side, out_side)) / n < -0.95 * math.sqrt(side_power * out_side_power):
+        mid, out_mid = a[:, 0] + a[:, 1], b[:, 0] + b[:, 1]
+        mid_power, out_mid_power = power(mid), power(out_mid)
+        if (mid_power >= 0.01 * (left + right) and out_mid_power >= 0.01 * (out_left + out_right)
+                and float(_np.dot(mid, out_mid)) / n > 0.95 * math.sqrt(mid_power * out_mid_power)):
+            return "stereo_channels_reversed", "成片左右声道疑似与母带相反，请分别核对左右声道。"
+    return None
 
 
 def _last_active_sec(samples: Any, sample_rate: int) -> float:
@@ -1056,7 +1091,7 @@ def _apply_av_start_offset(
     """Fold container first-packet A/V PTS offset into waveform drift offsets.
 
     ``av_start_offset_sec = first_decoded_audio_pts - first_decoded_video_pts``.
-    Because ``_decode_mono_audio`` strips container timestamps, a positive
+    Because ``_decode_stereo_audio`` strips container timestamps, a positive
     ``av_start_offset_sec`` means decoded audio actually lags video by that amount
     (reducing ``offset_ms`` in ``audio_drift``'s positive=ahead sign convention).
     """
@@ -1416,8 +1451,17 @@ def inspect_versions(
                     try:
                         progress_fn(f"正在比对 {label} 音频与母带同步偏差…")
                         sr = _audio_drift.DEFAULT_SR
-                        ref_arr, ref_hash = _decode_mono_audio(ffmpeg_exe, mst_p, sr, cancelled=cancel_fn)
-                        tgt_arr, tgt_hash = _decode_mono_audio(ffmpeg_exe, out_p, sr, cancelled=cancel_fn)
+                        ref_pcm, ref_hash = _decode_stereo_audio(ffmpeg_exe, mst_p, sr, cancelled=cancel_fn)
+                        tgt_pcm, tgt_hash = _decode_stereo_audio(ffmpeg_exe, out_p, sr, cancelled=cancel_fn)
+                        _check_cancelled(cancel_fn)
+                        channel_issue = _channel_issue(ref_pcm, tgt_pcm)
+                        if channel_issue:
+                            code, text = channel_issue
+                            ver_findings.append({"version": key, "severity": "review",
+                                                 "code": code, "message": f"{label} {text}"})
+                        ref_arr = (ref_pcm[:, 0] + ref_pcm[:, 1]) * 0.5
+                        tgt_arr = (tgt_pcm[:, 0] + tgt_pcm[:, 1]) * 0.5
+                        del ref_pcm, tgt_pcm
                         if len(tgt_arr) == 0:
                             ver_findings.append(
                                 {
