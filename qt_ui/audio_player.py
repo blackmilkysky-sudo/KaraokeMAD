@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import audio_tools
+from atomic_files import retry_windows_lock
 
 try:
     import winsound
@@ -219,6 +220,7 @@ class SliceAuditionPlayer:
         self._closed = False
         self._backend_pref = backend
         self._backend_used = "winmm"
+        self.last_error = ""
         self._winmm = _WinMMWaveOutPlayer()
 
     def load_async(self, work) -> None:
@@ -267,6 +269,7 @@ class SliceAuditionPlayer:
             os.close(fd)
             p = Path(name)
             self._temp_files.append(p)
+            self._idx = len(self._temp_files) - 1
             return p
         self._idx = (self._idx + 1) % len(self._temp_files)
         return self._temp_files[self._idx]
@@ -309,22 +312,32 @@ class SliceAuditionPlayer:
                 self._backend_used = "winmm"
                 return True
         if winsound is None:
+            self.last_error = "无法打开音频输出设备，请检查 Windows 播放设备。"
             return False
         data = pcm_bytes
         if self._volume < 0.999:
             arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) * self._volume
             data = np.clip(arr, -32768, 32767).astype("<i2").tobytes()
-        tmp = self._next_temp()
         try:
-            with wave.open(str(tmp), "wb") as wf:
+            tmp = self._next_temp()
+            # Retry only the open. Never repeat playback or replay a partial write.
+            with retry_windows_lock(tmp.open, "wb") as stream, wave.open(stream, "wb") as wf:
                 wf.setnchannels(2)
                 wf.setsampwidth(2)
                 wf.setframerate(self.SAMPLE_RATE)
                 wf.writeframes(data)
-            winsound.PlaySound(str(tmp), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except (OSError, wave.Error) as exc:
+            self.last_error = f"无法写入试听临时文件，请检查磁盘空间和目录权限。{exc}"
+            return False
+        try:
+            flags = winsound.SND_FILENAME | winsound.SND_ASYNC
+            if winsound is _REAL_WINSOUND:
+                flags |= winsound.SND_NODEFAULT
+            winsound.PlaySound(str(tmp), flags)
             self._backend_used = "winsound"
             return True
-        except Exception:
+        except (OSError, RuntimeError) as exc:
+            self.last_error = f"无法播放试听音频，请检查 Windows 播放设备。{exc}"
             return False
 
     def _decode_atempo_pcm(self, p: Path, start_sec: float, end_sec: float | None, speed: float) -> bytes | None:
@@ -358,12 +371,16 @@ class SliceAuditionPlayer:
         speed: float = 1.0,
     ) -> bool:
         self.stop()
+        self.last_error = ""
         if not audio_path:
+            self.last_error = "请先选择试听音频。"
             return False
         if not self._use_winmm() and winsound is None:
+            self.last_error = "未找到可用的音频播放后端，请检查 Windows 播放设备。"
             return False
         p = Path(audio_path)
         if not p.is_file():
+            self.last_error = f"找不到音频文件，请重新选择。{p.name}"
             return False
 
         start_sec = max(0.0, float(start_sec))
@@ -388,6 +405,7 @@ class SliceAuditionPlayer:
                 else:
                     i1 = min(len(pcm), max(i0 + int(0.15 * self.SAMPLE_RATE), int(round(float(end_sec) * self.SAMPLE_RATE))))
                 if i1 <= i0:
+                    self.last_error = "播放位置已到音频末尾，请向前移动播放头或检查歌词时间。"
                     return False
                 chunk = pcm[i0:i1]
                 if not self._play_pcm_bytes(chunk.tobytes()):
@@ -402,6 +420,7 @@ class SliceAuditionPlayer:
         # Multi-speed (0.5x / 0.75x / 1.25x / etc.) or uncached fallback via FFmpeg pipe -> RAM PCM
         raw_pcm = self._decode_atempo_pcm(p, start_sec, end_sec, speed)
         if not raw_pcm:
+            self.last_error = "无法解码所选片段，请检查音频、播放位置和 FFmpeg。"
             return False
         n_frames = len(raw_pcm) // 4
         dur = (n_frames / self.SAMPLE_RATE) * speed
@@ -449,7 +468,7 @@ class SliceAuditionPlayer:
             self._audio_duration = 0.0
         for p in self._temp_files:
             try:
-                p.unlink(missing_ok=True)
+                retry_windows_lock(p.unlink, missing_ok=True)
             except OSError:
                 pass
         self._temp_files.clear()

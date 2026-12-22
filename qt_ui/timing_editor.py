@@ -2264,6 +2264,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         if not self._player.play_window(self.audio_path, s, self._play_stop_sec, speed=speed):
             # An auto-next failure must not keep the previous line's timer alive.
             self.stop_play()
+            self._toast("试听已停止", self._player.last_error or "请检查音频和播放位置。", tone="warn")
             return
         self.ribbon.playhead_sec = s
         self._play_timer.start()

@@ -63,6 +63,49 @@ def _make_wheel_event(
 
 
 class TestWorkflowFixes(unittest.TestCase):
+    def test_fallback_playback_alternates_files_and_retries_sharing_violation(self):
+        from qt_ui import audio_player as audio
+        sound = Mock(SND_FILENAME=1, SND_ASYNC=2, SND_PURGE=4)
+        player = audio.SliceAuditionPlayer(backend="winsound")
+        self.addCleanup(player.cleanup)
+        pcm = bytes(4410 * 4)
+        with patch.object(audio, "winsound", sound):
+            self.assertTrue(player._play_pcm_bytes(pcm))
+            self.assertTrue(player._play_pcm_bytes(pcm))
+            self.assertTrue(player._play_pcm_bytes(pcm))
+            paths = [c.args[0] for c in sound.PlaySound.call_args_list]
+            self.assertNotEqual(paths[0], paths[1])
+            self.assertEqual(paths[0], paths[2])
+            real_open = Path.open
+            attempts = []
+
+            def busy_once(path, *args, **kwargs):
+                attempts.append(path)
+                if len(attempts) == 1:
+                    busy = PermissionError()
+                    busy.winerror = 32
+                    raise busy
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", busy_once):
+                self.assertTrue(player._play_pcm_bytes(pcm))
+            self.assertEqual(attempts, [Path(paths[1])] * 2)
+            self.assertEqual(sound.PlaySound.call_count, 4)
+            player.cleanup()
+            self.assertTrue(all(not Path(p).exists() for p in paths))
+
+    def test_timing_temp_failure_stops_and_explains_fallback(self):
+        from qt_ui import audio_player as audio
+        wb = SyllableRibbonWorkbench(context=ws.ProjectContext(), shell=Mock())
+        self.addCleanup(wb.cleanup)
+        wb.audio_path = __file__
+        with patch.object(audio, "winsound", Mock(SND_PURGE=4)), \
+                patch.object(wb._player, "_get_cached_pcm", return_value=audio.np.zeros((44100, 2), dtype="<i2")), \
+                patch.object(audio.tempfile, "mkstemp", side_effect=PermissionError("blocked")):
+            wb.toggle_play_line()
+            self.assertFalse(wb._play_timer.isActive())
+            self.assertIn("临时", wb.shell.toast.call_args.args[1])
+
     def test_continuous_slow_track_switch_ignores_previous_duration(self):
         from qt_ui import audio_player as audio
         silent = Mock(SND_FILENAME=1, SND_ASYNC=2, SND_PURGE=4)
