@@ -12,6 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def describe(r):
+    if r.get("schema") == "utatsumugi.adobe_pcm.v1":
+        video, pcm = r["video"], r["pcm"]
+        return ["无损封装与完整性检查通过", r["output"],
+                f"{video['decoded_frames']} 帧 · {video['fps']} fps · 视频码流未变",
+                f"{pcm['sample_rate']} Hz · {pcm['codec']} · PCM 样本未变",
+                r["note"]]
     if 'requested_versions' in r and 'versions' in r:
         labels = {'pass': '通过', 'review': '待复核', 'fail': '未通过'}
         rows = ['交付一致性核对 · ' + labels[r['status']], r['note']]

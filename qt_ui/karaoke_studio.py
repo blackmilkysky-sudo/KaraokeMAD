@@ -1725,7 +1725,11 @@ class Delivery(GlassCard):
         self.audit = PillButton('核对已交付版本', variant='soft')
         self.audit.setToolTip('按勾选版本、格式和目录完整解码，核对视频流与各自原始音轨。已主动应用的偏移也会计入差值。')
         self.audit.clicked.connect(self.audit_versions)
+        self.pcm_remux = PillButton('Adobe 无损音轨封装…', variant='soft')
+        self.pcm_remux.setToolTip('将另行导出的 PCM WAV 或 AIFF 与 Adobe 成片直拷封装为 MKV。')
+        self.pcm_remux.clicked.connect(self.open_adobe_pcm)
         self.body.addLayout(row(self.sw_open_nle, self.nle_combo, None, self.audit))
+        self.body.addLayout(row(self.pcm_remux, None))
 
         self.go = PillButton('开始交付', variant='primary')
         self.stop = PillButton('取消', variant='ghost')
@@ -2009,6 +2013,10 @@ class Delivery(GlassCard):
         self.inputs = inputs
         self.refresh_sync()
         self._update_status_summary()
+
+    def open_adobe_pcm(self):
+        from qt_ui.adobe_pcm_dialog import AdobePCMDialog
+        AdobePCMDialog(self).exec()
 
     def audit_versions(self):
         if not self._check_delivery_inputs():
