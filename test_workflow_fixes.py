@@ -398,6 +398,49 @@ class TestWorkflowFixes(unittest.TestCase):
                     self.assertEqual(play.call_args.args[1], 2.5)
                     self.assertEqual(play.call_args.args[2] is None, mode == "continuous")
 
+    def test_auto_next_stops_before_untimed_tail(self):
+        wb = SyllableRibbonWorkbench(context=ws.ProjectContext(), shell=Mock())
+        self.addCleanup(wb.cleanup)
+        wb.doc = at.parse_lrc_document("[00:05.00]空[00:06.00]\n[00:09.00]光[00:10.00]")
+        blank = at.TimedLine(1, "", [at.TimedToken("未", None, None)])
+        wb.doc.lines.insert(1, blank)
+        wb.doc.lines.append(at.TimedLine(3, "", [at.TimedToken("尾", None, None)]))
+        wb._refresh_line_list()
+        wb.select_line(0)
+        wb.audio_path = "dummy.wav"
+        wb.sw_auto_next.setChecked(True, animate=False)
+        with patch.object(wb._player, "play_window", return_value=True) as play:
+            wb.toggle_play_line()
+            wb._on_play_tick()
+            self.assertEqual(wb.current_line_idx, 2)
+            wb._on_play_tick()
+            self.assertEqual(wb.current_line_idx, 2)
+            self.assertFalse(wb._play_timer.isActive())
+            self.assertEqual(play.call_count, 2)
+
+    def test_continuous_pause_between_ticks_and_final_position(self):
+        wb = SyllableRibbonWorkbench(context=ws.ProjectContext(), shell=Mock())
+        self.addCleanup(wb.cleanup)
+        wb.doc = at.parse_lrc_document("[00:05.00]空[00:06.00]")
+        wb._refresh_line_list()
+        wb.select_line(0)
+        wb.audio_path = "dummy.wav"
+        wb.sw_continuous.setChecked(True, animate=False)
+        with patch.object(wb._player, "play_window", return_value=True) as play, \
+                patch.object(wb._player, "current_time", return_value=5.024) as position:
+            wb.toggle_play_line()
+            wb.toggle_play_line()
+            self.assertAlmostEqual(wb.ribbon.playhead_sec, 5.024)
+            wb.toggle_play_line()
+            self.assertEqual(play.call_args.args, ("dummy.wav", 5.024, None))
+            position.return_value = 8.333
+            wb._player._audio_duration = 8.333
+            wb._on_play_tick()
+            self.assertFalse(wb._play_timer.isActive())
+            self.assertAlmostEqual(wb.ribbon.playhead_sec, 8.333)
+            wb.toggle_play_line()
+            self.assertEqual(play.call_args.args, ("dummy.wav", 0.0, None))
+
     def test_enable_continuous_during_playback(self):
         wb = SyllableRibbonWorkbench(context=ws.ProjectContext(), shell=Mock())
         self.addCleanup(wb.cleanup)

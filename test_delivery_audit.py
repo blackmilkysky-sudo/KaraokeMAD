@@ -116,6 +116,28 @@ class DeliveryAuditTests(unittest.TestCase):
             wf.writeframes(pcm.tobytes())
         return path
 
+    def test_audible_tail_missing_even_if_audio_and_video_end_together(self):
+        sr = 16000
+        rng = np.random.default_rng(914)
+        data = 0.12 * rng.standard_normal(12 * sr)
+        master = self._write_pcm_wav('uncut.wav', data, sr=sr)
+        padded = data.copy()
+        padded[-sr // 2:] = 0.
+        muted = self._write_pcm_wav('muted.wav', padded, sr=sr)
+        for name, duration, wav in [('short', '11.5', master), ('padded', '12', muted)]:
+            with self.subTest(name=name):
+                out = self.root / (name + '.mkv')
+                self.ffmpeg('-f', 'lavfi', '-i', 'color=s=160x90:r=24:d=12', '-i', wav.name,
+                            '-t', duration, '-c:v', 'libx264', '-preset', 'ultrafast',
+                            '-c:a', 'pcm_s16le', out.name)
+                result = audit.inspect_versions({'on': out}, {'on': master})
+                self.assertEqual(result['status'], 'review', result['findings'])
+                self.assertEqual(result['versions']['on']['drift']['status'], 'pass')
+                self.assertIn('audio_tail_missing', [f['code'] for f in result['findings']])
+                # Trimming only existing silence must remain a clean match.
+                control = audit.inspect_versions({'on': out}, {'on': muted})
+                self.assertEqual(control['status'], 'pass', control['findings'])
+
     def test_av_joint_shift_keeps_sync_and_audio_only_delay_fails_with_sign(self):
         # Independent fixture: 12.0 s @ 60/1 fps (720 frames, 16.6667 ms/frame),
         # lossless 16 kHz mono aperiodic noise (no lossy encoder priming delay).
@@ -189,6 +211,17 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(unknown['versions']['on']['drift']['status'], 'review')
         self.assertIn('av_start_unconfirmed', [f['code'] for f in unknown['findings']])
 
+    def test_listening_hint_locates_difference_and_ignores_gain_only(self):
+        sr = 8000
+        rng = np.random.default_rng(435)
+        first = rng.normal(0, 0.1, 75 * sr).astype('f')
+        second = first * 0.5
+        self.assertEqual(audit._listening_hint(first, second, sr), '')
+        self.assertEqual(audit._listening_hint(first, np.zeros_like(first), sr), '')
+        self.assertEqual(audit._listening_hint(first[:sr], second, sr), '')
+        second[68*sr:72*sr] += rng.normal(0, 0.05, 4*sr)
+        self.assertIn('01:08–01:12', audit._listening_hint(first, second, sr))
+
     def test_shared_accompaniment_swap_and_indistinguishable_masters(self):
         # Independent fixture: 12.0 s @ 24/1 fps (288 frames), lossless 16 kHz PCM.
         # Shared accompaniment A + independent vocal B:
@@ -247,6 +280,8 @@ class DeliveryAuditTests(unittest.TestCase):
             pairs = {(f['version'], f['code']) for f in rep['findings']}
             self.assertIn(('off', 'audio_master_ambiguous'), pairs, label)
             self.assertIn(('chorus', 'audio_master_ambiguous'), pairs, label)
+            self.assertTrue(all('对照复听' in f['message'] for f in rep['findings']
+                                if f['code'] == 'audio_master_ambiguous'))
             for key in ('off', 'chorus'):
                 self.assertEqual(rep['versions'][key]['status'], 'review', label)
                 self.assertEqual(rep['versions'][key]['drift']['status'], 'pass', label)

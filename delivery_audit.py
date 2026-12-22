@@ -47,7 +47,7 @@ VERSIONS: dict[str, str] = dict(delivery.VERSIONS)
 _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _AUDIT_NOTE = (
-    "本报告仅执行只读流解析、全帧解码校验、压缩视频流哈希与多窗口波形相关性比对，"
+    "本报告仅执行只读流解析、全帧解码校验、压缩视频流哈希、多窗口波形比对与片尾声音检查，"
     "不代表已完成人工实听或画面观感验收。"
 )
 
@@ -818,6 +818,44 @@ def _decode_mono_audio(
     return _np.frombuffer(usable, dtype="<f4").copy(), pcm_hash
 
 
+def _last_active_sec(samples: Any, sample_rate: int) -> float:
+    """Estimate the end of audible material independently of container padding."""
+    block = max(1, round(sample_rate * 0.020))
+    whole = len(samples) // block * block
+    if not whole:
+        return 0.0
+    frames = samples[:whole].reshape(-1, block)
+    # 20 ms RMS blocks. Ignore quiet noise below -60 dBFS or 50 dB below
+    # the loudest block. Ignore an incomplete final block.
+    power = _np.einsum("ij,ij->i", frames, frames) / block
+    active = _np.flatnonzero(power >= max(1e-6, float(power.max()) * 1e-5))
+    return (int(active[-1]) + 1) * block / sample_rate if len(active) else 0.0
+
+
+def _listening_hint(first: Any, second: Any, sample_rate: int) -> str:
+    """Locate a contrasting four-second excerpt, never use it to decide identity."""
+    size = min(len(first), len(second))
+    if size < 4 * sample_rate:
+        return ""
+    a, b = first[:size], second[:size]
+    rms_a = math.sqrt(float(_np.dot(a, a)) / size)
+    rms_b = math.sqrt(float(_np.dot(b, b)) / size)
+    if min(rms_a, rms_b) < 1e-4:
+        return ""
+    # Match overall level so a gain change alone cannot suggest a vocal entry.
+    diff = a / rms_a - b / rms_b
+    seconds = size // sample_rate
+    chunks = diff[:seconds * sample_rate].reshape(seconds, sample_rate)
+    power = _np.einsum("ij,ij->i", chunks, chunks) / sample_rate
+    scores = _np.convolve(power, _np.ones(4), mode="valid")
+    start = int(scores.argmax())
+    if scores[start] < 0.0004:  # Difference RMS below 1% of the normalized masters.
+        return ""
+    end = start + 4
+    return (f"建议对照复听母带差异较明显的片段 "
+            f"{start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}。")
+
+
 def _summarize_drift(
     raw_report: Mapping[str, Any],
     *,
@@ -1425,6 +1463,20 @@ def inspect_versions(
                                 })
                             entry["drift"] = drift_summary
                             ver_findings.extend(drift_findings)
+                            # A common trim or a silence pad can leave the video/audio
+                            # endpoints and all shared drift windows in agreement.
+                            master_end = _last_active_sec(ref_arr, sr)
+                            output_end = _last_active_sec(tgt_arr, sr)
+                            if master_end - output_end > 0.12 + 1e-6:
+                                ver_findings.append({
+                                    "version": key, "severity": "review",
+                                    "code": "audio_tail_missing",
+                                    "message": (
+                                        f"{label} 成片最后检出声音约在 {output_end:.2f} 秒，"
+                                        f"母带约在 {master_end:.2f} 秒。请复听片尾，"
+                                        "检查尾音是否被截断或被静音替代。"
+                                    ),
+                                })
                     except InterruptedError:
                         raise
                     except ImportError as exc:
@@ -1705,12 +1757,13 @@ def inspect_versions(
                         f"有效窗口相关性过于接近（自身 {own_score:.2f} vs 另一母带 {alt_score:.2f}），"
                         "单靠波形相关性无法确认未错轨（待人工实听复核）。"
                     )
+                hint = _listening_hint(decoded_masters[key][0], decoded_masters[other_key][0], sr)
                 findings.append(
                     {
                         "version": key,
                         "severity": "review",
                         "code": "audio_master_ambiguous",
-                        "message": msg,
+                        "message": msg + hint,
                     }
                 )
                 if versions_out[key]["status"] == "pass":

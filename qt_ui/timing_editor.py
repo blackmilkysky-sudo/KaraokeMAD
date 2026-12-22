@@ -2230,8 +2230,6 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             ln = self.doc.lines[i]
             if ln.start_sec is not None:
                 return i
-        if after_idx + 1 < len(self.doc.lines):
-            return after_idx + 1
         return None
 
     def _start_playback_for_current_mode(self, *, from_line_start: bool = False) -> None:
@@ -2273,9 +2271,25 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
 
     def toggle_play_line(self) -> None:
         if self._play_timer.isActive():
+            self._capture_playhead()
             self.stop_play()
             return
+        # Only an explicit Play at the exact end of a continuous run restarts it.
+        if (self.sw_continuous.isChecked() and self._play_mode == "continuous"
+                and self._player.duration_sec > 0
+                and self.ribbon.playhead_sec == self._player.duration_sec):
+            self.ribbon.playhead_sec = 0.0
+            if self.doc.lines:
+                self._focus_line_ui(0, preserve_playhead=True)
+            self.ribbon.ensure_playhead_visible(0.0)
         self._start_playback_for_current_mode(from_line_start=False)
+
+    def _capture_playhead(self) -> None:
+        # A pause or natural end can fall between two 30 ms timer ticks.
+        self.ribbon.playhead_sec = self._player.current_time()
+        if self._play_mode == "continuous":
+            self.ribbon.ensure_playhead_visible(self.ribbon.playhead_sec)
+        self.ribbon.update()
 
     def _find_line_at_time(self, sec: float) -> int | None:
         for i, ln in enumerate(self.doc.lines):
@@ -2296,6 +2310,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
                     self._focus_line_ui(nxt, preserve_playhead=False)
                     self._start_playback_for_current_mode(from_line_start=True)
                     return
+            self._capture_playhead()
             self.stop_play()
             return
 

@@ -79,7 +79,7 @@ class DirectorTests(unittest.TestCase):
             self.assertEqual(self.task.project, self.session.project)
         with self.assertRaises(ValueError):
             self.task.validate(dict(self.reply, task="other"))
-        self.media.unlink()
+        retry_windows_lock(self.media.unlink)
         with self.assertRaises(ValueError):
             self.task.apply(self.session, self.lib, self.reply, "")
 
