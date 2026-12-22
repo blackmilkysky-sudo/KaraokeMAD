@@ -55,6 +55,8 @@ class DirectorTask:
     def __init__(self, session, library):
         self.project = deepcopy(session.project)
         self.path = session.path
+        self._source_signatures = {s["path"]: self._source_signature(s["path"])
+                                   for s in self.project["media"]["videos"]}
         self.library = deepcopy(library)
         self.fps = session.fps
         meta = self.project["metadata"]
@@ -153,11 +155,44 @@ class DirectorTask:
                 alerts[cid] = " · ".join(issues)
         return alerts
 
-    def apply(self, session, library, reply, instructions):
+    def review_frames(self, clip_id, proposed):
+        """Aligned raw source frames for the exact centered replacement."""
+        clip = next(c for c in self.project["tracks"]["video"][0]["clips"] if c["id"] == clip_id)
+        shot = self.library[proposed]
+        length = clip["length"]
+        if length <= 0 or shot["end"] - shot["start"] < length:
+            raise ValueError("候选镜头长度不足")
+        sources = self.project["media"]["videos"]
+        proposed_start = (shot["start"] + shot["end"] - length) // 2
+        return [(clip["start"] + off,
+                 (sources[clip["source"]]["path"], clip["frame"] + off),
+                 (sources[shot["source"]]["path"], proposed_start + off))
+                for off in (0, (length - 1) // 2, length - 1)]
+
+    @staticmethod
+    def _source_signature(path):
+        try:
+            st = Path(path).stat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def check_current(self, session, library):
         if (session.path != self.path or session.has_external_change()
                 or session.project != self.project or library != self.library):
-            raise ValueError("工程或镜头库已变化，请重新打开导演窗口。")
+            raise ValueError("时间线、锁定或镜头库已变化，旧方案不能应用。请关闭并重新生成方案。")
+
+    def check_sources(self, edits):
+        paths = {p for e in edits for _, old, new in self.review_frames(e["clip"], e["shot"])
+                 for p, _ in (old, new)}
+        if any(self._source_signature(p) is None or
+               self._source_signature(p) != self._source_signatures.get(p) for p in paths):
+            raise ValueError("原镜头或建议镜头源文件已离线或变化，请重新打开工程、生成方案。")
+
+    def apply(self, session, library, reply, instructions):
+        self.check_current(session, library)
         changes = self.validate(reply)
+        self.check_sources(reply["edits"])
         current = dict(_eligible(session.project, library, self.fps))
         if not changes or any(k not in current for k in changes.values()):
             raise ValueError("未选择换镜或源文件已离线。")

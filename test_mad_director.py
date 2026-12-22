@@ -104,6 +104,47 @@ class DirectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             director.DirectorTask(self.session, self.lib)
 
+
+    def test_review_alignment_and_replaced_file(self):
+        samples = self.task.review_frames("c001", "1-4")
+        self.assertEqual([(t, old[1], new[1]) for t, old, new in samples],
+                         [(0, 0, 251), (23, 23, 274), (47, 47, 298)])
+        self.media.write_bytes(b"replacement source")
+        with self.assertRaisesRegex(ValueError, "源文件"):
+            self.task.apply(self.session, self.lib, self.reply, "")
+        self.assertFalse(self.session.can_undo)
+
+    def test_real_three_frame_review(self):
+        import subprocess
+        import audio_tools
+        from PySide6 import QtWidgets as W
+        from qt_ui.mad_director import DirectorDialog
+        from qt_ui.mad_editor import QtMadEditorWidget
+        subprocess.run([audio_tools.FFMPEG, "-nostdin", "-v", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=18",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(self.media)], check=True)
+        self.task = director.DirectorTask(self.session, self.lib)
+        app = W.QApplication.instance() or W.QApplication([])
+        editor = QtMadEditorWidget()
+        try:
+            editor.session = self.session
+            editor.shot_library = self.lib
+            dialog = DirectorDialog(editor)
+            dialog._preview(json.dumps(dict(self.reply, task=self.task.token)))
+            dialog.compare_button.click()
+            deadline = time.monotonic() + 10
+            while not dialog.compare_button.isEnabled() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.02)
+            self.assertEqual([title.text().split(" · ")[0] for title, _, _ in dialog.sample_labels],
+                             ["起", "中", "末"])
+            for _, original, variant in dialog.sample_labels:
+                self.assertFalse(original.pixmap().isNull(), dialog.compare_hint.text())
+                self.assertFalse(variant.pixmap().isNull(), dialog.compare_hint.text())
+                self.assertNotEqual(original.pixmap().toImage(), variant.pixmap().toImage())
+        finally:
+            editor.cleanup()
+
     def test_stale_input(self):
         self.session.video_clips[0]["note"] = "manual"
         with self.assertRaises(ValueError):

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from PySide6 import QtCore as C, QtWidgets as W
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from qt_ui.widgets import GlassCard, PillButton
 from qt_ui.theme import THEME
 from director import DirectorTask, codex_args, find_codex
@@ -12,12 +12,14 @@ from director import DirectorTask, codex_args, find_codex
 
 class DirectorDialog(W.QDialog):
     prepared = C.Signal(object, str)
+    comparison_ready = C.Signal(int, object)
 
     def __init__(self, editor):
         super().__init__(editor)
         self.editor = editor
         self.task = DirectorTask(editor.session, editor.shot_library)
         self.reply = None
+        self._comparison_generation = 0
         self.process = self.folder = None
         self.cancelled = False
         self.setWindowTitle("Agent 导演 · 审阅初剪")
@@ -67,6 +69,27 @@ class DirectorDialog(W.QDialog):
         for col in (1, 2):
             self.table.setColumnWidth(col, 140)
         card.body.addWidget(self.table, 1)
+        comparison = W.QHBoxLayout()
+        self.compare_button = self._button(comparison, "取样对比 · 起 / 中 / 末", self._compare_row)
+        self.compare_button.setEnabled(False)
+        self.compare_hint = W.QLabel("选择一条建议，再点击取样。")
+        self.compare_hint.setWordWrap(True)
+        comparison.addWidget(self.compare_hint, 1)
+        card.body.addLayout(comparison)
+        self.comparison = W.QGridLayout()
+        self.sample_labels = []
+        for col in range(3):
+            title = W.QLabel()
+            self.comparison.addWidget(title, 0, col + 1)
+            left, right = W.QLabel(), W.QLabel()
+            self.comparison.addWidget(left, 1, col + 1)
+            self.comparison.addWidget(right, 2, col + 1)
+            self.sample_labels.append((title, left, right))
+        self.comparison.addWidget(W.QLabel("原镜头"), 1, 0)
+        self.comparison.addWidget(W.QLabel("建议镜头"), 2, 0)
+        card.body.addLayout(self.comparison)
+        self.comparison_ready.connect(self._show_comparison)
+        self.table.currentCellChanged.connect(lambda *_: self._reset_comparison())
         footer = W.QHBoxLayout()
         layout.addLayout(footer)
         self.toggle = self._button(footer, "全选 / 全不选", self._toggle)
@@ -88,6 +111,7 @@ class DirectorDialog(W.QDialog):
         self.reply = None
         self.confirm.setEnabled(False)
         self.table.setRowCount(0)
+        self._reset_comparison()
         self.summary.clear()
         self.status.setText("准备好后发送给 Codex，或复制任务交给其他 Agent。")
 
@@ -146,7 +170,77 @@ class DirectorDialog(W.QDialog):
             reason.setToolTip(edit["reason"])
             self.table.setItem(row, 3, reason)
         self.reply = reply
+        if edits:
+            self.table.selectRow(0)
+        self._reset_comparison()
         self._selection_changed()
+
+    def _reset_comparison(self):
+        self._comparison_generation += 1
+        for group in self.sample_labels:
+            for label in group:
+                label.clear()
+        self.compare_button.setEnabled(bool(self.reply and self.table.currentRow() >= 0))
+        self.compare_hint.setText("未取样：缩略图不是实际出入点，建议应用前核对。")
+
+    def _compare_row(self):
+        row = self.table.currentRow()
+        if not self.reply or not 0 <= row < len(self.reply["edits"]):
+            return
+        edit = self.reply["edits"][row]
+        self._reset_comparison()
+        try:
+            self.task.check_current(self.editor.session, self.editor.shot_library)
+            self.task.check_sources([edit])
+            samples = self.task.review_frames(edit["clip"], edit["shot"])
+        except (ValueError, KeyError, IndexError) as exc:
+            self.compare_hint.setText(str(exc))
+            self.confirm.setEnabled(False)
+            return
+        self.compare_button.setEnabled(False)
+        generation = self._comparison_generation
+        self.compare_hint.setText("正在读取本机原始帧…")
+        decoder = self.editor._decoder
+        fps = self.task.fps
+
+        def work():
+            rows = []
+            cache = {}
+            for frame, old, new in samples:
+                for key in (old, new):
+                    if key not in cache:
+                        try:
+                            cache[key] = next(iter(decoder._decode_run(*key, fps, 1)), None)
+                        except (OSError, ValueError):
+                            cache[key] = None
+                rows.append((frame, cache[old], cache[new]))
+            try:
+                self.comparison_ready.emit(generation, rows)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_comparison(self, generation, rows):
+        if generation != self._comparison_generation:
+            return
+        missing = 0
+        for column, ((title, old, new), (frame, a, b)) in enumerate(zip(self.sample_labels, rows)):
+            title.setText(f"{('起', '中', '末')[column]} · {frame / self.task.fps:.3f}s")
+            for label, image in ((old, a), (new, b)):
+                if image is None:
+                    label.setText("⚠ 取样失败")
+                    missing += 1
+                else:
+                    image = image.convert("RGB")
+                    pm = G.QPixmap.fromImage(G.QImage(image.tobytes(), image.width, image.height,
+                                                     image.width * 3, G.QImage.Format.Format_RGB888))
+                    label.setPixmap(pm.scaled(172, 96, C.Qt.AspectRatioMode.KeepAspectRatio,
+                                              C.Qt.TransformationMode.SmoothTransformation))
+        self.compare_button.setEnabled(True)
+        self.compare_hint.setText(
+            f"⚠ {missing} 帧无法验证，请先检查素材。" if missing
+            else "原始帧；不包含叠化、缩放或扫色合成。请按时间对照。")
 
     def _selected(self):
         return [edit for i, edit in enumerate(self.reply["edits"])
@@ -183,6 +277,7 @@ class DirectorDialog(W.QDialog):
                             dict(self.reply, edits=self._selected()), self.notes.toPlainText())
         except (ValueError, KeyError, IndexError) as exc:
             self.status.setText(str(exc))
+            self.confirm.setEnabled(False)
             return
         self.accept()
 
