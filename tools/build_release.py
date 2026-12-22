@@ -33,7 +33,7 @@ GUIDES = {"AGENT_WORKFLOW.md", "MAD_VISION.md", "MAD_FOLDER_AGENT.md", "ROADMAP.
 TOP_LEVEL_DOCS = ("README.md", "使用说明.md", "THIRD_PARTY_NOTICES.md")
 REQUIRED_MODULES = {
     "atomic_files.py", "batch_projects.py", "kana_variants.py", "korean_review_state.py",
-    "nico_style_transfer.py", "delivery_audit.py", "mad/project_compare.py", "qt_ui/mad_director.py",
+    "nico_style_transfer.py", "delivery_audit.py", "adobe_pcm.py", "qt_ui/adobe_pcm_dialog.py", "mad/project_compare.py", "qt_ui/mad_director.py",
     "mad/director.py", "mad/native_preview.py", "mad/transition_timing.py",
     "mad/vision_backend.py",
 }
