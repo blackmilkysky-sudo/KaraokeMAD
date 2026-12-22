@@ -875,3 +875,72 @@ def apply_style(config: NicoKaraConfig, payload: Any) -> NicoKaraConfig:
         setattr(updated.layout, field_name, inc_layout[field_name])
 
     return updated
+
+
+COLLECTION_SCHEMA = "utatsumugi.nico_style_collection.v1"
+MAX_COLLECTION_STYLES = 64
+
+
+def validate_collection(data: Any) -> list[dict[str, Any]]:
+    """Accept only existing, allowlisted v1 style objects under one envelope."""
+    if (not isinstance(data, Mapping) or set(data) != {"schema", "styles"}
+            or data["schema"] != COLLECTION_SCHEMA):
+        raise NicoStyleValidationError("不支持的 Nico 样式组格式")
+    styles = data["styles"]
+    if not isinstance(styles, list) or not 1 <= len(styles) <= MAX_COLLECTION_STYLES:
+        raise NicoStyleValidationError("样式组须包含 1–64 个样式")
+    items = [validate_style_payload(style) for style in styles]
+    if any(item["layout"] != items[0]["layout"] for item in items):
+        raise NicoStyleValidationError("样式组中的全局排版须一致")
+    return items
+
+
+def _collection_indices(indices, count):
+    selected = list(indices)
+    if (not selected or len(selected) > MAX_COLLECTION_STYLES
+            or any(type(i) is not int or not 0 <= i < count for i in selected)
+            or len(set(selected)) != len(selected)):
+        raise NicoStyleValidationError("请选择有效且不重复的样式")
+    return sorted(selected)
+
+
+def export_collection(config, indices):
+    _check_config(config)
+    snapshot = deepcopy(config)
+    items = []
+    for index in _collection_indices(indices, len(config.presets)):
+        snapshot.active_preset_index = index
+        items.append(export_style(snapshot))
+    data = {"schema": COLLECTION_SCHEMA, "styles": items}
+    validate_collection(data)
+    return data
+
+
+def apply_collection(config, data, indices, *, include_layout=False):
+    """Append selected presets without switching or replacing the active preset."""
+    active = _check_config(config)
+    items = validate_collection(data)
+    selected = _collection_indices(indices, len(items))
+    result = deepcopy(config)
+    # Use the existing transfer contract with a neutral preset, never a target
+    # preset, so omitted optional brushes cannot inherit target project state.
+    neutral = deepcopy(config)
+    neutral.presets = [NicoStylePreset()]
+    neutral.active_preset_index = 0
+    names = {preset.name.casefold() for preset in result.presets}
+    for i in selected:
+        incoming = apply_style(neutral, items[i])
+        preset = incoming.active_preset
+        base = preset.name
+        counter = 2
+        while preset.name.casefold() in names:
+            suffix = f" ({counter})"
+            preset.name = base[:120 - len(suffix)] + suffix
+            counter += 1
+        names.add(preset.name.casefold())
+        result.presets.append(preset)
+    if include_layout:
+        for key, value in items[0]["layout"].items():
+            setattr(result.layout, key, value)
+    result.active_preset_index = active
+    return result

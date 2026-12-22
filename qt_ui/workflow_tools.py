@@ -874,24 +874,85 @@ def subtitle_menu(studio,button):
                        ('复制简介时间戳（B站 / YouTube）','timestamps')]:
         menu.add_action(label,lambda m=mode:subtitle_action(studio,m))
     menu.add_separator()
-    for label,mode in [('保存当前 Nico 样式…','save_nico'),('保存 ASS 样式与声部配色…','save'),
+    for label,mode in [('保存当前 Nico 样式…','save_nico'),('导出 Nico 样式组…','save_nico_group'),('保存 ASS 样式与声部配色…','save'),
                        ('导入样式预设…','load')]:
         menu.add_action(label,lambda m=mode:subtitle_action(studio,m))
     menu.popup_under(button)
 
 
-def _save_nico_style(studio, path):
+def _write_nico_style_file(path, payload):
     from tempfile import TemporaryDirectory
     import atomic_files
-    import nico_style_transfer as transfer
 
     target = Path(path)
-    payload = transfer.export_style(studio.nico_config(persist=False))
     with TemporaryDirectory(dir=target.parent) as tmp:
         stage = Path(tmp)
         (stage / target.name).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf8')
         atomic_files.publish_new_files(stage, target.parent, [target.name])
+
+
+def _save_nico_style(studio, path):
+    import nico_style_transfer as transfer
+
+    _write_nico_style_file(path, transfer.export_style(studio.nico_config(persist=False)))
     studio.status.setText('已保存当前 Nico 样式与排版间距，不含声部分配和文件路径。')
+
+
+def _choose_nico_group(studio, title, names, *, active=None, layout_changes=None):
+    dialog = W.QDialog(studio)
+    dialog.setWindowTitle(title)
+    box = W.QVBoxLayout(dialog)
+    box.addWidget(W.QLabel('勾选需要的样式。导入只添加新样式，不替换或切换当前样式。'))
+    rows = W.QListWidget()
+    box.addWidget(rows)
+    for i, name in enumerate(names):
+        item = W.QListWidgetItem(name)
+        item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(QtCore.Qt.CheckState.Checked if i == active else QtCore.Qt.CheckState.Unchecked)
+        rows.addItem(item)
+    shared = W.QCheckBox('同时应用共享排版间距（影响本曲所有样式）')
+    if layout_changes:
+        box.addWidget(shared)
+        details = W.QPlainTextEdit('\n'.join(layout_changes))
+        details.setReadOnly(True)
+        details.setMaximumHeight(105)
+        box.addWidget(details)
+    buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+    box.addWidget(buttons)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+
+    def selection():
+        return [i for i in range(rows.count()) if rows.item(i).checkState() == QtCore.Qt.CheckState.Checked]
+
+    def update():
+        buttons.button(W.QDialogButtonBox.StandardButton.Ok).setEnabled(0 < len(selection()) <= 64)
+
+    rows.itemChanged.connect(update)
+    update()
+    dialog.resize(520, 400)
+    if dialog.exec() != W.QDialog.DialogCode.Accepted:
+        return [], False
+    return selection(), shared.isChecked()
+
+
+def _import_nico_group(studio, data):
+    import nico_style_transfer as transfer
+
+    items = transfer.validate_collection(data)
+    cfg = studio.nico_config(persist=False)
+    layout = [change for change in transfer.preview_style(cfg, items[0]) if change.startswith("layout.")]
+    selected, shared = _choose_nico_group(studio, '导入 Nico 样式组',
+                                         [item['style']['name'] for item in items], layout_changes=layout)
+    if not selected:
+        return
+    updated = transfer.apply_collection(cfg, data, selected, include_layout=shared)
+    extras = dict(studio.ctx.extras, nicokara_studio=updated.to_dict())
+    studio.ctx.update(extras=extras, require_save=True)
+    studio.last_style = studio.cache_key = None
+    studio.refresh()
+    studio._rebuild_compositor()
+    studio.status.setText(f'已添加 {len(selected)} 个 Nico 样式，当前样式不变。')
 
 
 def _import_nico_style(studio, data):
@@ -995,6 +1056,17 @@ def subtitle_action(studio,mode):
                 studio.shell.toast('已复制简介时间戳',f'共 {count} 条，可直接粘贴到投稿简介。',tone='ok')
             return
         import style_presets as presets
+        if mode=='save_nico_group':
+            import nico_style_transfer as transfer
+            cfg = studio.nico_config(persist=False)
+            selected, _ = _choose_nico_group(studio, '导出 Nico 样式组',
+                                              [p.name for p in cfg.presets], active=cfg.active_preset_index)
+            if selected:
+                path = new_file(studio, '导出 Nico 样式组', 'nico-styles.json', 'JSON (*.json)')
+                if path:
+                    _write_nico_style_file(path, transfer.export_collection(cfg, selected))
+                    studio.status.setText(f'已导出 {len(selected)} 个 Nico 样式及共享排版间距。')
+            return
         if mode=='save_nico':
             path=new_file(studio,'保存当前 Nico 样式','nico-style.json','JSON (*.json)')
             if path:
@@ -1010,7 +1082,14 @@ def subtitle_action(studio,mode):
         path=choose(studio,'导入样式预设')
         if not path:
             return
-        data=json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        with Path(path).open('rb') as source:
+            raw = source.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError('样式文件超过 4 MiB')
+        data=json.loads(raw.decode('utf-8-sig'))
+        if isinstance(data,dict) and data.get('schema')=='utatsumugi.nico_style_collection.v1':
+            _import_nico_group(studio,data)
+            return
         if isinstance(data,dict) and data.get('schema')=='utatsumugi.nico_style.v1':
             _import_nico_style(studio,data)
             return
