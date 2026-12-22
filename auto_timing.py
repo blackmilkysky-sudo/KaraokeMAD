@@ -544,7 +544,119 @@ def _joint_release(line, following, rms, pos, floor):
         last.boundary_hint = f"持续人声可能延至 {end:.2f} 秒，下一句可能从 {start:.2f} 秒开始。请连听两句。"
 
 
-def _refine_vocal_tails(doc, samples):
+def _retime_span(tokens, start, end, hint, weights=None):
+    """Interpolate just the unsupported span, leaving its neighbours in place."""
+    if weights is None:
+        weights = [max(1, len(t.kana)) if not _is_non_singing_char(t.text) else .25 for t in tokens]
+    unit = (end - start) / sum(weights)
+    if unit * min(weights) < .02:
+        return
+    pos = start
+    for token, weight in zip(tokens, weights):
+        token.start = round(pos, 3)
+        pos += unit * weight
+        token.end = round(pos, 3)
+        token.confidence = min(token.confidence, .4)
+    tokens[0].boundary_hint = hint
+
+
+def _repair_compressed_runs(ts, matched, template, rests):
+    """Use local anchors; a repeat can supply relative rhythm, never absolute time."""
+    sung = [i for i, t in enumerate(ts) if t.kana]
+    if len(sung) < 5:
+        return
+    anchors = sorted({sung[0], sung[-1], *matched})
+    for a, b in zip(anchors, anchors[1:]):
+        start, end = ts[a].start, ts[b].start
+        if b-a < 3 or end-start < .8 or any(start < right and left < end for left, right in rests):
+            continue
+        lengths = [t.end-t.start for t in ts[a:b]]
+        if sum(v < .065 for v in lengths) < 2 and max(lengths) < .65 * (end-start):
+            continue
+        weights = None
+        if template:
+            reference = template[a:b]
+            total = sum(reference)
+            if .75 * total <= end-start <= 1.33 * total and min(reference) >= .065:
+                weights = reference
+        hint = ('重复句按本段起止位置和另一遍的节奏估算，请试听。' if weights else
+                '连续字界过密，已在相邻识别点间重新分配，请试听。')
+        _retime_span(ts[a:b], start, end, hint, weights)
+
+
+def _repair_vocal_phrases(doc, rms, floor, matches):
+    """Separate weak CTC prefixes across real rests on an isolated vocal stem."""
+    import numpy as np
+    from bisect import bisect_right
+
+    quiet = rms < 2 * floor
+    edges = np.flatnonzero(np.diff(np.r_[0, quiet, 0]))
+    rests = [(int(a)/50, int(b)/50) for a, b in edges.reshape(-1, 2) if b-a >= 20]
+    # Require a sustained restart, not a transient or the end of the file.
+    gaps = [(a, b) for a, b in rests if np.count_nonzero(~quiet[round(b*50):round(b*50)+15]) >= 9]
+    onsets = [g[1] for g in gaps]
+    templates = {}
+    eligible = {}
+    for li, line in enumerate(doc.lines):
+        ts = line.tokens
+        if not ts or not all(t.is_timed and not t.manual for t in ts):
+            continue
+        if line.anchor_start is not None or line.anchor_end is not None:
+            continue
+        # Snapshot only identical token sequences and readings before any edits.
+        key = tuple((t.text, t.kana) for t in ts)
+        eligible[li] = key
+        if len(matches[li]) >= max(3, len(key) / 2):
+            if key not in templates or len(matches[li]) > templates[key][0]:
+                templates[key] = len(matches[li]), [t.end-t.start for t in ts]
+    for li, key in eligible.items():
+        ts = doc.lines[li].tokens
+        previous = doc.lines[li-1] if li else None
+        start = ts[0].start
+        # A missed first sound can make a prefix borrow the previous phrase's
+        # last event. Work backwards from the next supported token.
+        for j in range(min(3, len(ts)-2), 0, -1):
+            right = ts[j].start
+            k = bisect_right(onsets, right) - 1
+            if k < 0:
+                continue
+            release, onset = gaps[k]
+            if not .10 <= right-onset <= 2.25 or onset-start > 5:
+                continue
+            prefix = ts[:j]
+            latin = bool(re.fullmatch(r'[A-Za-zＡ-Ｚａ-ｚ]+', ts[0].text))
+            pickup = latin and start-onset > .5 and not any(t.kana for t in prefix)
+            if not pickup and (start >= release or ts[j-1].start > release or onset-start < .6
+                               or sum(bool(t.kana) for t in prefix) > 2
+                               or any(i in matches[li] for i in range(j))):
+                continue
+            if previous and previous.end_sec is not None and previous.end_sec > onset:
+                continue
+            _retime_span(prefix, onset, right, '句首跨过人声停顿，已按重新起声位置估算，请试听。')
+            break
+
+    for li, key in eligible.items():
+        ts = doc.lines[li].tokens
+        # A nearly unrecognised line can be squeezed into half a vocal phrase.
+        # Require the next line to corroborate the end of this isolated phrase.
+        k = bisect_right(onsets, ts[0].start + .10) - 1
+        if (0 <= k < len(gaps)-1 and li+1 in eligible and len(ts) >= 5
+                and not matches[li] and all(t.kana for t in ts)):
+            left = onsets[k]
+            right, restart = gaps[k+1]
+            if (abs(doc.lines[li+1].start_sec - restart) < .18
+                    and 0 <= ts[0].start-left < 1.5 and 1.4 < right-ts[-1].end < 3
+                    and 3 < right-left < 9 and any(t.end-t.start < .065 for t in ts)
+                    and (li == 0 or (doc.lines[li-1].end_sec or 0) <= left)):
+                _retime_span(ts, left, right, '识别缺字，已根据前后人声停顿估算本句，请整句试听。')
+                continue
+        count, template = templates.get(key, (0, None))
+        if count <= len(matches[li]):
+            template = None
+        _repair_compressed_runs(ts, matches[li], template, rests)
+
+
+def _refine_vocal_tails(doc, samples, matches=None):
     """Follow sustained energy to a clear release on an isolated 16 kHz vocal stem."""
     import numpy as np
     frames = np.asarray(samples[:len(samples) // 320 * 320]).reshape(-1, 320)
@@ -552,6 +664,8 @@ def _refine_vocal_tails(doc, samples):
         return
     rms = np.sqrt(np.mean(frames ** 2, axis=1))
     floor = max(0.002, float(np.percentile(rms, 90)) * 0.07)
+    if matches is not None:
+        _repair_vocal_phrases(doc, rms, floor, matches)
     for i, line in enumerate(doc.lines):
         if not line.tokens:
             continue
@@ -590,6 +704,31 @@ def _refine_vocal_tails(doc, samples):
                 last.end = release
 
 
+def _align_between_fixed_lines(chain, events, lines, fixed):
+    """Keep a repeated chorus on its own side of already timed lines."""
+    from bisect import bisect_left
+    if not fixed:
+        return singing.align(chain, events)
+    times = [event[0] for event in events]
+    mapping = []
+    left = first = 0
+    for index in sorted(fixed):
+        line = lines[index]
+        right = left
+        while right < len(chain) and chain[right][1].line_idx < index:
+            right += 1
+        stop = bisect_left(times, line.start_sec, lo=first)
+        if right > left:
+            block = singing.align(chain[left:right], events[first:stop])
+            mapping.extend(None if hit is None else first+hit for hit in block)
+        first = bisect_left(times, line.end_sec, lo=stop)
+        left = right
+    if left < len(chain):
+        block = singing.align(chain[left:], events[first:])
+        mapping.extend(None if hit is None else first+hit for hit in block)
+    return mapping
+
+
 def auto_align_ctc(
     doc: TimedDocument | str,
     audio_path: str | Path,
@@ -618,6 +757,12 @@ def auto_align_ctc(
     for line in doc.lines:
         for token in line.tokens:
             token.boundary_hint = ""
+    fixed = {i for i, line in enumerate(doc.lines)
+             if line.start_sec is not None and line.end_sec is not None
+             and all(t.manual and (t.is_timed or _is_non_singing_char(t.text)) for t in line.tokens)}
+    if fixed and len(fixed) == len(doc.lines):
+        rep(100, "已保留逐字时间点")
+        return doc
 
     rep(10, "正在运行本地 kaiwa-kana-ctc 音素识别…")
     passes = singing.recognise(samples, lambda f, m: rep(10 + int(f * 72), m), passes=1, cancelled=cancelled)
@@ -631,6 +776,8 @@ def auto_align_ctc(
     tok_spans: dict[tuple[int, int], tuple[int, int]] = {}
 
     for li, ln in enumerate(doc.lines):
+        if li in fixed:
+            continue
         # Skip pure credit lines at top
         if lyrics.CREDIT.match(ln.plain.strip()) or re.search(r"\bCV[.：: ]", ln.plain, re.I):
             continue
@@ -645,16 +792,22 @@ def auto_align_ctc(
                 chain.append((ch, unit))
             tok_spans[(li, ti)] = (c0, len(chain))
 
+    if not chain and fixed:
+        rep(100, "已保留逐字时间点，其余歌词缺少可对齐的日语读音")
+        return doc
     if not chain:
         raise ValueError("歌词中没有可用于日语 CTC 对齐的假名/汉字。")
 
-    mapping = singing.align(chain, events)
+    mapping = _align_between_fixed_lines(chain, events, doc.lines, fixed)
+    matches = [set() for _ in doc.lines]
 
     # Assign matched timestamps per token
     for (li, ti), (c0, c1) in tok_spans.items():
         tok = doc.lines[li].tokens[ti]
         hit_indices = [mapping[k] for k in range(c0, c1) if mapping[k] is not None]
         if hit_indices:
+            if len(hit_indices) == c1-c0 and all(chain[k][0] == events[mapping[k]][1] for k in range(c0, c1)):
+                matches[li].add(ti)
             first_ev = events[hit_indices[0]]
             last_ev = events[hit_indices[-1]]
             tok.start = round(float(first_ev[0]), 3)
@@ -667,7 +820,7 @@ def auto_align_ctc(
 
     # Interpolate any untimed tokens smoothly within each line and enforce monotonicity
     for li, ln in enumerate(doc.lines):
-        if not ln.tokens:
+        if not ln.tokens or li in fixed:
             continue
         timed_pts = [(i, t.start, t.end) for i, t in enumerate(ln.tokens) if t.start is not None]
         if not timed_pts:
@@ -737,7 +890,7 @@ def auto_align_ctc(
     check_cancel()
     # Ordinary separation and the backing-vocal workflow name the lead differently.
     if Path(audio_path).stem.casefold() in {"vocals", "lead_vocals"}:
-        _refine_vocal_tails(doc, samples)
+        _refine_vocal_tails(doc, samples, matches)
     rep(100, "AI 逐字打轴初稿生成完成！")
     return doc
 
