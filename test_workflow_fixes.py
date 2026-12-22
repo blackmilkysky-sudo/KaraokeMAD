@@ -418,7 +418,9 @@ class TestWorkflowFixes(unittest.TestCase):
         wb.audio_path = "dummy.wav"
         wb.ribbon.resize(900, 220)
         for mode in ("paused", "single", "auto_next", "continuous"):
-            with self.subTest(mode=mode), patch.object(wb._player, "play_window", return_value=True) as play:
+            with (self.subTest(mode=mode),
+                  patch("workflow_state.load_app_settings", return_value={"timing_neighbor_seek": True}),
+                  patch.object(wb._player, "play_window", return_value=True) as play):
                 wb.select_line(1)
                 wb.sw_auto_next.setChecked(mode == "auto_next", animate=False)
                 wb.sw_continuous.setChecked(mode == "continuous", animate=False)

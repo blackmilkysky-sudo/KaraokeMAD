@@ -202,6 +202,17 @@ class SettingsDialog(QtWidgets.QDialog):
         c_work.body.addWidget(self.sw_ctc_auto)
         lay.addWidget(c_work)
 
+        c_timing = GlassCard("逐字打轴", parent=host)
+        self.sw_timing_neighbor_seek = ToggleSwitch(
+            False,
+            "选中邻句音节时跳转播放头",
+            hint="默认只选中音节，红线和正在播放的音频不动。开启后点击邻句会跳到该字，"
+                 "播放中从该处继续。刻度尺和波形始终可直接定位。",
+            parent=c_timing,
+        )
+        c_timing.body.addWidget(self.sw_timing_neighbor_seek)
+        lay.addWidget(c_timing)
+
         c_del = GlassCard("第 7 步默认成片与投稿", parent=host)
         d_grid = QtWidgets.QGridLayout()
         d_grid.setHorizontalSpacing(12)
@@ -301,6 +312,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._set_combo(self.cmb_fmt, cfg.get("default_delivery_format", "mkv"))
         self._set_combo(self.cmb_engine, cfg.get("default_delivery_engine", "nico"))
         self.sw_ctc_auto.setChecked(bool(cfg.get("ctc_auto_fix", True)), animate=False)
+        self.sw_timing_neighbor_seek.setChecked(cfg.get("timing_neighbor_seek") is True, animate=False)
         self.ed_upload_url.setText(cfg.get("upload_url", DEFAULT_UPLOAD_URL))
 
     def _load_tool_values(self) -> None:
@@ -366,6 +378,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "default_delivery_format": str(self.cmb_fmt.currentData() or "mkv"),
             "default_delivery_engine": str(self.cmb_engine.currentData() or "nico"),
             "ctc_auto_fix": bool(self.sw_ctc_auto.isChecked()),
+            "timing_neighbor_seek": self.sw_timing_neighbor_seek.isChecked(),
             "upload_url": norm_url,
         }
 

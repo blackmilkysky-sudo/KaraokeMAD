@@ -812,6 +812,8 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         self._play_timer.timeout.connect(self._on_play_tick)
         self._play_mode: str = "single"  # 'single' | 'continuous' | 'auto_next'
         self._play_stop_sec: float | None = None
+        # During audition, editing another line is separate from the line being heard.
+        self._playback_edit_anchor: int | None = None
         self._resume_after_scrub: bool = False
         self._align_running: bool = False
         self._align_cancel = threading.Event()
@@ -1734,11 +1736,21 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         tokens = self.doc.lines[idx].tokens
         if not 0 <= token_idx < len(tokens) or tokens[token_idx].start is None:
             return
+        import workflow_state as ws
+
+        seek = ws.load_app_settings()["timing_neighbor_seek"]
         was_playing = self._play_timer.isActive()
-        self.select_line(idx)
-        self.ribbon.playhead_sec = tokens[token_idx].start
+        view = self.ribbon.view_start, self.ribbon.view_end
+        if seek:
+            self.stop_play()
+        elif was_playing and self._playback_edit_anchor is None:
+            self._playback_edit_anchor = self.current_line_idx
+        self._focus_line_ui(idx, preserve_playhead=True)
+        self.ribbon.view_start, self.ribbon.view_end = view
+        if seek:
+            self.ribbon.playhead_sec = tokens[token_idx].start
         self.ribbon.set_selection({token_idx}, primary=token_idx, emit=True)
-        if was_playing:
+        if seek and was_playing:
             self._start_playback_for_current_mode()
 
     def select_line(self, idx: int) -> None:
@@ -2196,6 +2208,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             "auto_next" if self.sw_auto_next.isChecked() else "single"
         )
         if speed_changed or mode != self._play_mode:
+            edit_anchor = self._playback_edit_anchor
             self.ribbon.playhead_sec = self._player.current_time()
             self.ribbon.ensure_playhead_visible(self.ribbon.playhead_sec)
             self.stop_play()
@@ -2203,7 +2216,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
                     and self.ribbon.playhead_sec >= self._player.duration_sec):
                 self.ribbon.update()
                 return
-            self._start_playback_for_current_mode()
+            self._start_playback_for_current_mode(edit_anchor=edit_anchor)
 
     def _idle_play_label(self) -> str:
         if self.sw_continuous.isChecked():
@@ -2232,13 +2245,18 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
                 return i
         return None
 
-    def _start_playback_for_current_mode(self, *, from_line_start: bool = False) -> None:
+    def _start_playback_for_current_mode(
+        self, *, from_line_start: bool = False, edit_anchor: int | None = None
+    ) -> None:
         self._resume_after_scrub = False
+        self._playback_edit_anchor = edit_anchor
         if not self.audio_path:
             self.stop_play()
             self._toast("请先选择音频", "支持播放人声或原唱试听本句。", tone="warn")
             return
-        ln = self._active_line()
+        ln = (self.doc.lines[edit_anchor]
+              if edit_anchor is not None and 0 <= edit_anchor < len(self.doc.lines)
+              else self._active_line())
         speed = self.current_play_speed()
 
         if self.sw_continuous.isChecked():
@@ -2304,9 +2322,12 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
     def _on_play_tick(self) -> None:
         if not self._play_timer.isActive():
             return
+        audition_line = self._playback_edit_anchor
+        if audition_line is None:
+            audition_line = self.current_line_idx
         if not self._player.is_playing:
             if self._play_mode == "auto_next" and self.sw_auto_next.isChecked():
-                nxt = self._next_playable_line_index(self.current_line_idx)
+                nxt = self._next_playable_line_index(audition_line)
                 if nxt is not None:
                     self._focus_line_ui(nxt, preserve_playhead=False)
                     self._start_playback_for_current_mode(from_line_start=True)
@@ -2320,12 +2341,12 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
 
         if self._play_mode == "continuous":
             hit = self._find_line_at_time(cur)
-            if hit is not None and hit != self.current_line_idx:
+            if self._playback_edit_anchor is None and hit is not None and hit != self.current_line_idx:
                 self._focus_line_ui(hit, preserve_playhead=True)
                 self.ribbon.playhead_sec = cur
             self.ribbon.ensure_playhead_visible(cur)
         elif self._play_mode == "auto_next" and self._play_stop_sec is not None and cur >= self._play_stop_sec:
-            nxt = self._next_playable_line_index(self.current_line_idx)
+            nxt = self._next_playable_line_index(audition_line)
             if nxt is not None:
                 self._focus_line_ui(nxt, preserve_playhead=False)
                 self._start_playback_for_current_mode(from_line_start=True)
@@ -2340,6 +2361,7 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         self._resume_after_scrub = False
         self._player.stop()
         self._play_stop_sec = None
+        self._playback_edit_anchor = None
         self._update_play_btn_label()
 
     def stamp_current_token(self) -> None:

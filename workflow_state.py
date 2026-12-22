@@ -52,6 +52,7 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "default_delivery_format": "mkv",
     "default_delivery_engine": "nico",
     "ctc_auto_fix": True,
+    "timing_neighbor_seek": False,
     "upload_url": "https://member.bilibili.com/platform/upload/video/frame",
 }
 
@@ -104,6 +105,7 @@ def load_app_settings() -> dict[str, Any]:
 
     if "ctc_auto_fix" in raw:
         out["ctc_auto_fix"] = bool(raw.get("ctc_auto_fix"))
+    out["timing_neighbor_seek"] = raw.get("timing_neighbor_seek") is True
 
     url = str(prefs.get("upload_url") or raw.get("upload_url") or out["upload_url"]).strip()
     out["upload_url"] = url or DEFAULT_APP_SETTINGS["upload_url"]
@@ -144,6 +146,8 @@ def save_app_settings(updates: dict[str, Any]) -> dict[str, Any]:
             merged[key] = v if v in VALID_DELIVERY_ENGINES else "nico"
         elif key == "ctc_auto_fix":
             merged[key] = bool(value)
+        elif key == "timing_neighbor_seek":
+            merged[key] = value is True
         elif key == "upload_url":
             v = str(value or "").strip()
             merged[key] = v or DEFAULT_APP_SETTINGS["upload_url"]
