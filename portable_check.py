@@ -1776,7 +1776,7 @@ def check_portable(
             )
         )
 
-    return _finalize_report(
+    report = _finalize_report(
         root_label=root_label,
         root_accessible=True,
         verify_hashes=verify_hashes,
@@ -1791,6 +1791,19 @@ def check_portable(
         libass_ready=libass_ready,
         fonts_ready=fonts_ready,
     )
+
+    marker = root / "portable-edition.json"
+    try:
+        if marker.resolve() == marker.absolute() and marker.is_file() and marker.stat().st_size <= 4096:
+            data = json.loads(marker.read_text(encoding="utf8"))
+            if isinstance(data, dict) and data.get("edition") == "editing-lite":
+                report["edition"] = {
+                    "name": "editing-lite",
+                    "note": "轻量编辑版省略可选 ONNX；基础检查及下方模型实际状态不变。不会自动下载模型。",
+                }
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return report
 
 
 def _section_counts(items: list[dict[str, Any]]) -> dict[str, int]:

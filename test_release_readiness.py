@@ -99,6 +99,36 @@ class ReleaseReadiness(unittest.TestCase):
                     self.assertEqual(old.read_bytes(), before)
                     old.unlink()
 
+    def test_editing_lite_links_companion_without_overwriting(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "models").mkdir()
+            (root / "models" / "fixture.onnx").write_bytes(b"fixture-only")
+            (root / "models" / "vocab.json").write_text("{}", encoding="utf8")
+            with patch.object(build_release, "ROOT", root), patch.object(
+                    build_release, "OPTIONAL_ONNX", ("fixture.onnx",)), patch.object(
+                    build_release, "inspect_release",
+                    return_value=([Path("models/vocab.json")], {"ok": True})), patch.object(
+                    build_release, "_source_revision", return_value={"head": "same", "dirty": False}):
+                target = build_release.build("v0.95.0-beta", lite=True)
+                main = json.loads(target.with_suffix(".manifest.json").read_bytes())
+                companion = target.parent / main["model_companion"]["archive"]
+                addon = json.loads(companion.with_suffix(".manifest.json").read_bytes())
+                self.assertEqual(main["git"], addon["git"])
+                self.assertEqual(addon["editing_lite"]["sha256"], main["sha256"])
+                self.assertEqual(main["model_companion"]["sha256"], hashlib.sha256(companion.read_bytes()).hexdigest())
+                with zipfile.ZipFile(target) as bundle:
+                    self.assertIn("KaraokeMAD/app/models/vocab.json", bundle.namelist())
+                    self.assertIn("KaraokeMAD/app/portable-edition.json", bundle.namelist())
+                    self.assertFalse(any(name.endswith(".onnx") for name in bundle.namelist()))
+                with zipfile.ZipFile(companion) as bundle:
+                    self.assertEqual(bundle.namelist(), ["models/fixture.onnx"])
+                    self.assertEqual(addon["files"][0]["sha256"], hashlib.sha256(bundle.read("models/fixture.onnx")).hexdigest())
+                old = companion.read_bytes()
+                with self.assertRaises(FileExistsError):
+                    build_release.build("v0.95.0-beta", lite=True)
+                self.assertEqual(companion.read_bytes(), old)
+
     def test_save_pair_keeps_old_files_and_edits_when_locked(self):
         with TemporaryDirectory() as tmp:
             session = ir.TimelineSession(project())
