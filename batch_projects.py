@@ -4,12 +4,15 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import time
 from typing import Any, Callable
 
-from atomic_files import write_json_atomic
+from tempfile import TemporaryDirectory
+
+from atomic_files import publish_new_files, write_json_atomic
 import song_runner
 from workflow_state import LEGACY_PROJECT_FILENAMES, PROJECT_FILENAME, SCHEMA_VERSION
 
@@ -229,6 +232,74 @@ def discover_batch_projects(projects_or_dir: str | Path | list[str | Path]) -> l
     return [Path(p).expanduser().resolve() for p in projects_or_dir if Path(p).is_file()]
 
 
+def _timing_digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _has_file(raw) -> bool:
+    return bool(raw and Path(raw).is_file())
+
+
+def _timing_pending(data: dict) -> bool:
+    extras = data.get("extras") or {}
+    draft = extras.get("batch_timing_review") if isinstance(extras, dict) else None
+    if not isinstance(draft, dict):
+        return False
+    path = data.get("timed_lrc")
+    return not (_has_file(path) and draft.get("approved_sha256") == _timing_digest(Path(path)))
+
+
+def approve_batch_timing(project: Path) -> dict:
+    """Explicitly approve the exact current bytes of the batch-generated timing."""
+    project = project.resolve(strict=True)
+    original = project.read_bytes()
+    data = json.loads(original.decode("utf-8-sig"))
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
+        raise ValueError("请选择歌紡ぎ单曲工程清单")
+    marker = (data.get("extras") or {}).get("batch_timing_review")
+    path = data.get("timed_lrc")
+    if not isinstance(marker, dict) or not _has_file(path):
+        raise ValueError("该工程没有可确认的批量打轴初稿")
+    marker["approved_sha256"] = _timing_digest(Path(path))
+    if project.read_bytes() != original:
+        raise ValueError("工程已改动，请重试")
+    write_json_atomic(project, data)
+    return {"items": [{"project": str(project), "status": "approved"}], "counts": {"approved": 1}}
+
+
+def preview_batch_projects(projects_or_dir, *, steps) -> dict:
+    """Read-only action; reports available inputs and review gates, never executes steps."""
+    if not steps or any(s not in BATCH_STEPS for s in steps):
+        raise ValueError("无效批量步骤")
+    items = []
+    for project in discover_batch_projects(projects_or_dir):
+        try:
+            data = json.loads(project.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
+                raise ValueError("无效工程清单")
+            timed = _has_file(data.get("timed_lrc"))
+            pending = _timing_pending(data)
+            status = {}
+            draft_planned = False
+            for step in steps:
+                if step == "separate":
+                    ready = all(_has_file(data.get(k)) for k in ("instrumental_audio", "vocals_audio"))
+                    status[step] = "existing" if ready else ("ready" if _has_file(data.get("source_audio")) else "missing_audio")
+                elif step == "align":
+                    lyric = _has_file(data.get("lyrics_file"))
+                    audio = any(_has_file(data.get(k)) for k in ("vocals_audio", "source_audio"))
+                    draft_planned = not timed and lyric and audio
+                    status[step] = "existing" if timed else ("ready" if draft_planned else "missing_audio_or_lyrics")
+                else:
+                    status[step] = ("needs_review" if pending or draft_planned else
+                                    ("ready" if timed else "missing_timed_lyrics"))
+            items.append({"project": str(project), "status": "preview", "steps": status})
+        except (OSError, ValueError) as exc:
+            items.append({"project": str(project), "status": "error", "reason": str(exc)})
+    return {"items": items, "counts": dict(Counter(x["status"] for x in items))}
+
+
 def _run_single_song_steps(
     proj_file: Path,
     steps: tuple[str, ...],
@@ -318,7 +389,11 @@ def _run_single_song_steps(
             )
             out_lrc = proj_dir / "lyrics" / f"{Path(lyr).stem}_timed.lrc"
             out_lrc.parent.mkdir(parents=True, exist_ok=True)
-            out_lrc.write_text(at.render_lrc_document(aligned), encoding="utf-8")
+            with TemporaryDirectory(dir=out_lrc.parent) as pending:
+                stage = Path(pending)
+                (stage / out_lrc.name).write_text(at.render_lrc_document(aligned), encoding="utf-8")
+                publish_new_files(stage, out_lrc.parent, [out_lrc.name])
+            extras["batch_timing_review"] = {"approved_sha256": None}
             data["timed_lrc"] = str(out_lrc.resolve())
             outputs["timed_lrc"] = data["timed_lrc"]
             step_logs[step] = "done"
@@ -326,6 +401,9 @@ def _run_single_song_steps(
             _save_manifest()
 
         elif step in ("export_ass", "export_srt", "export_vtt"):
+            if _timing_pending(data):
+                step_logs[step] = "skipped:批量打轴初稿待人工确认（approve-timing）"
+                continue
             lrc = str(data.get("timed_lrc") or "")
             if not lrc or not Path(lrc).is_file():
                 step_logs[step] = "skipped:缺少逐字 LRC"
@@ -442,8 +520,10 @@ def run_batch_projects(
     for idx, pf in enumerate(proj_files, 1):
         key = str(pf.resolve())
         try:
-            title_hint = str(json.loads(pf.read_text(encoding="utf-8-sig")).get("song_title") or pf.parent.name)
+            project_data = json.loads(pf.read_text(encoding="utf-8-sig"))
+            title_hint = str(project_data.get("song_title") or pf.parent.name)
         except Exception:
+            project_data = {}
             title_hint = pf.parent.name
 
         try:
@@ -461,7 +541,8 @@ def run_batch_projects(
             prev_steps = set(prev_rec.get("steps_done") or [])
             prev_outs = prev_rec.get("outputs") or {}
             outputs_ok = all(Path(p).is_file() for p in prev_outs.values() if p)
-            if set(norm_steps).issubset(prev_steps) and outputs_ok:
+            pending_exports = any(s.startswith("export_") for s in norm_steps) and _timing_pending(project_data)
+            if set(norm_steps).issubset(prev_steps) and outputs_ok and not pending_exports:
                 entry = {
                     "title": title_hint,
                     "project": key,
@@ -528,22 +609,28 @@ def run_batch_projects(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="批量创建与执行歌紡ぎ单曲工程，支持断点续跑")
-    parser.add_argument("action", choices=("plan", "create", "run"))
-    parser.add_argument("source", help="plan/create: 歌曲总目录；run: 已建批量工程目录")
+    parser.add_argument("action", choices=("plan", "create", "run", "approve-timing"))
+    parser.add_argument("source", help="plan/create: 歌曲总目录；run: 已建批量工程目录；approve-timing: 人工复核后的单曲工程清单")
     parser.add_argument("output", nargs="?", default="", help="plan/create: 在源目录之外存放新工程")
     parser.add_argument("--template", help="可选：复用现有工程的字幕样式")
     parser.add_argument("--steps", default="export_ass", help="run 动作执行的逗号分隔步骤（separate,align,export_ass,export_srt,export_vtt）")
     parser.add_argument("--backend", default="auto", help="分离设备：auto / cuda / directml / cpu")
     parser.add_argument("--no-skip-completed", action="store_true", help="忽略断点记录，重新检查所有歌曲")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览 run 的输入就绪与待确认状态，不写文件")
     args = parser.parse_args(argv)
     try:
-        if args.action == "run":
+        if args.dry_run and args.action != "run":
+            raise ValueError("--dry-run 仅用于 run")
+        if args.action == "approve-timing":
+            result = approve_batch_timing(Path(args.source))
+        elif args.action == "run":
             step_list = [s.strip() for s in str(args.steps).split(",") if s.strip()]
-            result = run_batch_projects(
+            execute = preview_batch_projects if args.dry_run else run_batch_projects
+            kwargs = {} if args.dry_run else {"skip_completed": not args.no_skip_completed, "backend": args.backend}
+            result = execute(
                 args.source,
                 steps=step_list,
-                skip_completed=not args.no_skip_completed,
-                backend=args.backend,
+                **kwargs,
             )
         else:
             if not args.output:
