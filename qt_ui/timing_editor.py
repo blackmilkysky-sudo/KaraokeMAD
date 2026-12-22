@@ -1460,8 +1460,44 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
             self.import_external_file(path)
 
     def import_external_file(self, path: str | Path) -> None:
+        from atomic_files import publish_new_files
+
         try:
             doc, lrc_text = tb.import_external_timing(path, reference_lyrics_text=self._current_lyrics_text())
+            source = Path(path).resolve()
+            target = source
+            copied_text = None
+            if source.suffix.lower() == ".sug":
+                copied_text = lrc_text
+            else:
+                raw, _ = lyrics_mod.read_text(source)
+                inline = tb._INLINE_RUBY_RE.search(raw) is not None
+                normalized = tb.from_inline_ruby(raw) if inline else raw
+                raw_rules = {line for line in raw.splitlines()
+                             if line.lstrip().startswith(("@Ruby", "@KMReading"))}
+                missing = [rule for rule in doc.trailing_rules if rule not in raw_rules]
+                # Keep external timestamps unchanged when only restoring metadata.
+                if missing or inline or source.suffix.lower() != ".lrc":
+                    seen = set(normalized.splitlines())
+                    additions = [rule for rule in missing if rule not in seen]
+                    copied_text = normalized.rstrip("\n") + "\n"
+                    if additions:
+                        copied_text += "\n".join(additions) + "\n"
+            if copied_text is not None:
+                for seq in range(100):
+                    suffix = "" if seq == 0 else f"_{seq + 1}"
+                    name = f"{source.stem}_imported{suffix}.lrc"
+                    try:
+                        with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
+                            temp_dir = Path(scratch)
+                            (temp_dir / name).write_text(copied_text, encoding="utf-8")
+                            publish_new_files(temp_dir, source.parent, [name])
+                        target = source.with_name(name)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise FileExistsError("找不到空闲的回读文件名")
         except Exception as exc:
             self._toast("回读外部打轴失败", str(exc), tone="error")
             return
@@ -1470,27 +1506,14 @@ class SyllableRibbonWorkbench(QtWidgets.QWidget):
         self._refresh_line_list()
         if self.doc.lines:
             self.select_line(0)
-        p = Path(path).resolve()
-        if p.suffix.lower() == ".sug":
-            out_lrc = p.with_name(f"{p.stem}_from_sug.lrc")
-            out_lrc.write_text(lrc_text, encoding="utf-8")
-            self.lyrics_path = str(out_lrc)
-            self._lyrics_mtime_ns = out_lrc.stat().st_mtime_ns
-            if self.ctx is not None:
-                if hasattr(self.ctx, "bind_lyrics"):
-                    self.ctx.bind_lyrics(out_lrc, is_timed=True)
-                else:
-                    self.ctx.update(timed_lrc=str(out_lrc))
-            self._toast("已从 .sug 回读并转为逐字 LRC", f"{out_lrc.name}（{len(doc.lines)} 句，已同步至各步骤）", tone="ok")
-        else:
-            self.lyrics_path = str(p)
-            self._lyrics_mtime_ns = p.stat().st_mtime_ns
-            if self.ctx is not None:
-                if hasattr(self.ctx, "bind_lyrics"):
-                    self.ctx.bind_lyrics(p, is_timed=True)
-                else:
-                    self.ctx.update(timed_lrc=str(p))
-            self._toast("已回读外部逐字 LRC", f"{p.name}（{len(doc.lines)} 句，已同步至各步骤）", tone="ok")
+        self.lyrics_path = str(target)
+        self._lyrics_mtime_ns = target.stat().st_mtime_ns
+        if self.ctx is not None:
+            if hasattr(self.ctx, "bind_lyrics"):
+                self.ctx.bind_lyrics(target, is_timed=True)
+            else:
+                self.ctx.update(timed_lrc=str(target))
+        self._toast("已回读外部逐字 LRC", f"{target.name}（{len(doc.lines)} 句，已同步至各步骤）", tone="ok")
 
     # ------------------------------------------------------------------ Multilingual / CTC Auto-Align
     def cancel_auto_align(self) -> None:
