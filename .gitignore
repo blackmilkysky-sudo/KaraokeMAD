@@ -39,6 +39,7 @@
 !/tools/release_inventory.py
 !/tools/run_tests.py
 !/tools/check_ae_layers.js
+!/tools/verify_ae_composite.py
 __pycache__/
 *.py[cod]
 *.log
